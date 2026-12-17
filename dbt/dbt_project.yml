@@ -1,0 +1,21 @@
+name: "sonic_lake"
+version: "0.1.0"
+config-version: 2
+
+profile: "sonic_lake"
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  sonic_lake:
+    silver:
+      +materialized: table
+      +schema: silver
+    gold:
+      +materialized: table
+      +schema: gold

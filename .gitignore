@@ -1,0 +1,29 @@
+# Secrets & local config
+.env
+*.token
+*spotify_token*.json
+
+# Local data lake & DuckDB artifacts (never commit raw personal listens or binary DBs)
+data/
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# dbt build artifacts
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS
+.DS_Store

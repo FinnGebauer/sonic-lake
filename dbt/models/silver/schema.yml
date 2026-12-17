@@ -1,0 +1,38 @@
+version: 2
+
+models:
+  - name: stg_listens_deduped
+    description: "Deduplicated ListenBrainz scrobbles (90s window dedup across Last.fm + Spotify)."
+    columns:
+      - name: listen_id
+        data_tests: [unique, not_null]
+      - name: listened_at
+        data_tests: [not_null]
+      - name: artist_norm
+        data_tests: [not_null]
+
+  - name: int_listening_sessions
+    description: "Listening events sessionized by 30-minute inactivity gaps."
+    columns:
+      - name: listen_id
+        data_tests: [unique, not_null]
+      - name: session_id
+        data_tests: [not_null]
+
+  - name: stg_musicdb_albums
+    description: "Normalized MusicDB albums (2018–2026) with canonical album keys."
+    columns:
+      - name: canonical_album_key
+        data_tests: [unique, not_null]
+
+  - name: int_artists_seen_live
+    description: "Artists seen live (both headliners and support acts) from Concerts tab."
+    columns:
+      - name: artist_norm
+        data_tests: [unique, not_null]
+
+  - name: dim_canonical_albums
+    description: "Unified album dimension across MusicDB and 12-year ListenBrainz history."
+    columns:
+      - name: canonical_album_key
+        data_tests: [unique, not_null]

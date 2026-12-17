@@ -1,0 +1,30 @@
+version: 2
+
+models:
+  - name: mart_album_engagement
+    description: "12-year engagement metrics, completion ratios, obsession archetypes, and live flags."
+    columns:
+      - name: canonical_album_key
+        data_tests: [unique, not_null]
+      - name: total_plays
+        data_tests: [not_null]
+      - name: obsession_archetype
+        data_tests: [not_null]
+
+  - name: mart_forgotten_obsessions
+    description: "Albums with >=35 plays untouched for 2+ years."
+    columns:
+      - name: canonical_album_key
+        data_tests: [unique, not_null]
+
+  - name: mart_taste_drift
+    description: "Yearly listening evolution & artist discovery rate (2014–2026)."
+    columns:
+      - name: listen_year
+        data_tests: [unique, not_null]
+
+  - name: mart_concerts_crossover
+    description: "Artist crossover between 12-year plays, MusicDB Favorites, and live concerts."
+    columns:
+      - name: artist_norm
+        data_tests: [unique, not_null]

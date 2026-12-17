@@ -1,0 +1,7 @@
+sonic_lake:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "../data/sonic_lake.duckdb"
+      threads: 4

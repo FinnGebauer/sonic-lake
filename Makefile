@@ -38,3 +38,12 @@ eval:
 
 recommend:
 	uv run python ml/ranker.py recommend --era backlog --brand-new-artists --top 15
+
+export-static:
+	uv run python pipelines/export_static.py
+
+dev-api:
+	uv run uvicorn app.main:app --app-dir backend --reload --port 8000
+
+dev-ui:
+	cd frontend && PATH="/opt/homebrew/bin:$$PATH" npm run dev

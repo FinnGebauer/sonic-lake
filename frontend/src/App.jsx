@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Disc3, Compass, GitBranch, BarChart3, Play, Pause, Volume2, ListMusic, Send, X } from "lucide-react";
+import { Disc3, Compass, GitBranch, Play, Pause, Volume2, ListMusic, Send, X, Power } from "lucide-react";
 import CrateDigger from "./components/CrateDigger.jsx";
 import SonicUniverse from "./components/SonicUniverse.jsx";
 import SceneLab from "./components/SceneLab.jsx";
@@ -156,6 +156,18 @@ export default function App() {
             >
               <ListMusic className="w-3.5 h-3.5" />
               Crate ({queue.queued.length})
+            </button>
+            <button
+              onClick={async () => {
+                if (window.confirm("Stop the local Sonic Lake server?")) {
+                  await fetch("/api/shutdown", { method: "POST" }).catch(() => {});
+                  window.close();
+                }
+              }}
+              className="p-1.5 rounded-md border border-slate-800 bg-slate-900 text-slate-400 hover:text-rose-400 hover:border-rose-500/40 transition"
+              title="Stop local Sonic Lake server"
+            >
+              <Power className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>

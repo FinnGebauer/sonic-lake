@@ -47,3 +47,9 @@ dev-api:
 
 dev-ui:
 	cd frontend && PATH="/opt/homebrew/bin:$$PATH" npm run dev
+
+install-app:
+	uv run python scripts/install_mac_app.py
+
+stop:
+	@if [ -f /tmp/sonic_lake.pid ]; then kill $$(cat /tmp/sonic_lake.pid) 2>/dev/null || true; rm -f /tmp/sonic_lake.pid; echo "Stopped Sonic Lake."; else echo "Not running."; fi

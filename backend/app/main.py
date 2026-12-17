@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Literal
@@ -567,6 +569,17 @@ def api_push_crate(req: PushCrateReq) -> dict:
     )
     con.close()
     return {"dry_run": False, "tracks": chosen, "spotify_url": sp_url, "album_count": len(q)}
+
+
+@app.post("/api/shutdown")
+def api_shutdown() -> dict:
+    """Gracefully stop the local Sonic Lake server (used by the macOS one-click app)."""
+    def _stop() -> None:
+        time.sleep(0.35)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=_stop, daemon=True).start()
+    return {"ok": True, "message": "Shutting down Sonic Lake server..."}
 
 
 # Serve built React frontend if present

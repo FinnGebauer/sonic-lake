@@ -36,3 +36,27 @@ models:
     columns:
       - name: canonical_album_key
         data_tests: [unique, not_null]
+
+  - name: dim_scene_graph_edges
+    description: "Weighted Scene Genealogy Graph edges (band members, side projects, producers, labels, LB similar artists)."
+    columns:
+      - name: edge_id
+        data_tests: [unique, not_null]
+      - name: src_node
+        data_tests: [not_null]
+      - name: dst_node
+        data_tests: [not_null]
+
+  - name: dim_artist_tags
+    description: "MusicBrainz crowd tags & genres aggregated per artist."
+    columns:
+      - name: artist_norm
+        data_tests: [not_null]
+      - name: tag
+        data_tests: [not_null]
+
+  - name: stg_album_previews
+    description: "Cached Deezer cover art & 30s MP3 track previews (up to 3 tracks/album)."
+    columns:
+      - name: canonical_album_key
+        data_tests: [unique, not_null]

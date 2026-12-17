@@ -28,3 +28,11 @@ models:
     columns:
       - name: artist_norm
         data_tests: [unique, not_null]
+
+  - name: mart_unheard_candidates
+    description: "External 3k–5k studio album catalog joined against 12-year listens & MusicDB for guaranteed 0-play discovery."
+    columns:
+      - name: canonical_album_key
+        data_tests: [unique, not_null]
+      - name: is_unheard_album
+        data_tests: [not_null]

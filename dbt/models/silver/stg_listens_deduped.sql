@@ -45,9 +45,12 @@ aliased as (
          + case when r.release_name is not null then 1 else 0 end) as meta_richness,
         cast(floor(r.listened_at / 90.0) as bigint) as ts_bucket_90s
     from raw r
+    left join {{ ref('excluded_non_music') }} ex
+        on r.artist_norm = ex.artist_norm
     left join {{ ref('album_aliases') }} a
         on r.artist_norm = a.raw_artist_norm
        and r.raw_album_norm = a.raw_album_norm
+    where ex.artist_norm is null
 ),
 
 deduped as (

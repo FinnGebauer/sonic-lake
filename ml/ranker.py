@@ -157,6 +157,34 @@ def mmr_select(
     return selected
 
 
+def load_dismissed_signals(con: duckdb.DuckDBPyConnection, towers: dict) -> tuple[np.ndarray | None, Counter]:
+    """Load dismissed albums from app_state.user_triage for live Rocchio negative feedback."""
+    dismissed_vecs: list[np.ndarray] = []
+    dismissed_prov: Counter[str] = Counter()
+    try:
+        rows = con.execute("""
+            select canonical_album_key
+            from app_state.user_triage
+            where status = 'dismissed'
+        """).fetchall()
+    except Exception:
+        return None, dismissed_prov
+
+    for (key,) in rows:
+        if key in towers["clap"]:
+            dismissed_vecs.append(towers["clap"][key]["vec"])
+        anorm = key.split("::", 1)[0] if "::" in key else ""
+        pinfo = towers["ppr"].get(anorm)
+        if pinfo and pinfo.get("provenance"):
+            dismissed_prov[pinfo["provenance"]] += 1
+
+    if not dismissed_vecs:
+        return None, dismissed_prov
+    neg_centroid = np.mean(np.array(dismissed_vecs, dtype=np.float32), axis=0)
+    neg_centroid /= max(float(np.linalg.norm(neg_centroid)), 1e-8)
+    return neg_centroid, dismissed_prov
+
+
 def recommend_unheard(
     con: duckdb.DuckDBPyConnection,
     towers: dict,
@@ -167,8 +195,9 @@ def recommend_unheard(
     max_per_artist: int = 1,
     seed_query: str | None = None,
 ) -> list[dict]:
-    """Run Multi-Tower Reciprocal Rank Fusion + MMR over guaranteed-unheard albums."""
+    """Run Multi-Tower Reciprocal Rank Fusion + Rocchio Negative Feedback + MMR over unheard albums."""
     favs = load_favorite_profiles(con, towers)
+    neg_clap_vec, dismissed_prov = load_dismissed_signals(con, towers)
 
     # Optional seed album override
     seed_clap_vec = None
@@ -233,11 +262,17 @@ def recommend_unheard(
                 top_idx = np.argsort(-sims)[:5]
                 clap_score = float(sims[top_idx].mean())
                 closest_fav = fav_clap_names[int(top_idx[0])]
+            if clap_score is not None and neg_clap_vec is not None:
+                # Rocchio negative feedback: push away from acoustic region of dismissed albums
+                neg_sim = max(0.0, float(np.dot(cv, neg_clap_vec)))
+                clap_score = clap_score - 0.35 * neg_sim
 
-        # Tower B: Degree-Normalized Scene Graph PPR
+        # Tower B: Degree-Normalized Scene Graph PPR (dampened if user dismissed siblings from same bridge)
         ppr_info = towers["ppr"].get(anorm)
         ppr_score = ppr_info["score"] if ppr_info else 0.0
         ppr_prov = ppr_info["provenance"] if ppr_info else ""
+        if ppr_prov and dismissed_prov.get(ppr_prov, 0) > 0:
+            ppr_score = ppr_score / (1.0 + 0.85 * dismissed_prov[ppr_prov])
 
         # Tower C: Session Item2Vec (artist-level if present in sessions)
         i2v_score = None

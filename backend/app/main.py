@@ -376,6 +376,117 @@ def api_universe() -> dict:
     return {"count": len(points), "points": points}
 
 
+@app.get("/api/neighbors")
+def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) -> dict:
+    """Return 3-layer constellation connections for a selected Sonic Universe star:
+      - clap:    Top nearest neighbors in 512-D mean-centered CLAP neural audio space
+      - scene:   Connected albums via MusicBrainz / indie labels / ListenBrainz scene graph
+      - session: Connected albums via 12-year Session Item2Vec listening flow
+    """
+    con = get_con(read_only=True)
+    towers = get_towers()
+    anorm = key.split("::", 1)[0] if "::" in key else ""
+
+    # Lookup all universe album metadata keyed by canonical_album_key and by artist_norm
+    meta_rows = con.execute("""
+        select
+            coalesce(e.canonical_album_key, u.canonical_album_key) as k,
+            coalesce(e.artist, u.artist) as artist,
+            coalesce(e.album, u.album) as album,
+            coalesce(e.artist_norm, u.artist_norm) as artist_norm,
+            coalesce(u.release_year, e.musicdb_year, 0) as yr,
+            coalesce(u.is_unheard_album, false) as unheard,
+            coalesce(e.is_favorite, false) as is_fav
+        from main_gold.mart_album_engagement e
+        full outer join main_gold.mart_unheard_candidates u on e.canonical_album_key = u.canonical_album_key
+        where coalesce(e.in_musicdb, false) or coalesce(u.is_unheard_album, false)
+    """).fetchall()
+
+    by_key = {r[0]: r for r in meta_rows}
+    by_artist: dict[str, list[tuple]] = {}
+    for r in meta_rows:
+        by_artist.setdefault(r[3], []).append(r)
+
+    # 1. Layer A: 512-D CLAP nearest neighbors
+    clap_nbrs: list[dict] = []
+    if key in towers["clap"]:
+        qv = towers["clap"][key]["vec"]
+        scored = []
+        for ok, info in towers["clap"].items():
+            if ok == key or ok not in by_key:
+                continue
+            scored.append((float(np.dot(qv, info["vec"])), ok))
+        scored.sort(reverse=True)
+        for sc, ok in scored[:top_k]:
+            m = by_key[ok]
+            clap_nbrs.append({
+                "key": ok, "artist": m[1], "album": m[2], "year": int(m[4] or 0),
+                "unheard": bool(m[5]), "score": round(sc, 3), "layer": "clap",
+                "reason": f"CLAP 512-D ({sc*100:.0f}%)",
+            })
+
+    # 2. Layer B: Scene Graph neighbors (direct edges or shared indie label)
+    scene_nbrs: list[dict] = []
+    seen_scene_keys: set[str] = {key}
+    if anorm:
+        edge_rows = con.execute("""
+            select
+                case when src_node = ? then dst_node else src_node end as other_art,
+                edge_type,
+                edge_weight
+            from main_silver.dim_scene_graph_edges
+            where (src_node = ? and dst_kind = 'artist')
+               or (dst_node = ? and src_kind = 'artist')
+            order by edge_weight desc
+            limit 30
+        """, [anorm, anorm, anorm]).fetchall()
+        for other_art, etype, ew in edge_rows:
+            cands = by_artist.get(other_art) or []
+            # Pick best album for that artist (prefer CLAP-embedded / favorite / recent)
+            cands_sorted = sorted(cands, key=lambda x: (x[0] in towers["clap"], bool(x[6]), int(x[4] or 0)), reverse=True)
+            for m in cands_sorted[:1]:
+                if m[0] in seen_scene_keys:
+                    continue
+                seen_scene_keys.add(m[0])
+                scene_nbrs.append({
+                    "key": m[0], "artist": m[1], "album": m[2], "year": int(m[4] or 0),
+                    "unheard": bool(m[5]), "score": round(float(ew), 2), "layer": "scene",
+                    "reason": etype.replace("_", " "),
+                })
+                if len(scene_nbrs) >= 8:
+                    break
+            if len(scene_nbrs) >= 8:
+                break
+
+    # 3. Layer C: 12-Year Session Item2Vec neighbors
+    session_nbrs: list[dict] = []
+    seen_sess_keys: set[str] = {key}
+    if anorm and anorm in towers["i2v"]:
+        qv = towers["i2v"][anorm]
+        art_sims = sorted(
+            ((float(np.dot(qv, ov)), oa) for oa, ov in towers["i2v"].items() if oa != anorm and oa in by_artist),
+            reverse=True,
+        )
+        for sc, oa in art_sims[:12]:
+            cands_sorted = sorted(by_artist[oa], key=lambda x: (x[0] in towers["clap"], bool(x[6]), int(x[4] or 0)), reverse=True)
+            for m in cands_sorted[:1]:
+                if m[0] in seen_sess_keys:
+                    continue
+                seen_sess_keys.add(m[0])
+                session_nbrs.append({
+                    "key": m[0], "artist": m[1], "album": m[2], "year": int(m[4] or 0),
+                    "unheard": bool(m[5]), "score": round(sc, 3), "layer": "session",
+                    "reason": f"Session flow ({sc*100:.0f}%)",
+                })
+                if len(session_nbrs) >= 8:
+                    break
+            if len(session_nbrs) >= 8:
+                break
+
+    con.close()
+    return {"key": key, "clap": clap_nbrs, "scene": scene_nbrs, "session": session_nbrs}
+
+
 @app.get("/api/scene-graph")
 def api_scene_graph(artist: str = Query("the saddest landscape")) -> dict:
     """Return MusicBrainz scene lineage + ListenBrainz edges + Session Item2Vec neighbors for an artist."""

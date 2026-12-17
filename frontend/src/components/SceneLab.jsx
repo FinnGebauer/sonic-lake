@@ -1,5 +1,212 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { GitBranch, Search } from "lucide-react";
+
+function ForceGraphCanvas({ graph, onSelectArtist }) {
+  const cvRef = useRef(null);
+  const nodesRef = useRef([]);
+  const edgesRef = useRef([]);
+  const hoverRef = useRef(null);
+
+  useEffect(() => {
+    if (!graph) return;
+    const centerNorm = graph.artist_norm;
+    const nodeMap = new Map();
+    const edges = [];
+
+    nodeMap.set(centerNorm, { id: centerNorm, label: centerNorm, kind: "center", x: 0, y: 0, vx: 0, vy: 0, r: 16 });
+
+    (graph.edges || []).slice(0, 26).forEach(e => {
+      const isSrcCenter = e.src_norm === centerNorm;
+      const otherId = isSrcCenter ? e.dst_norm : e.src_norm;
+      const otherLbl = isSrcCenter ? e.dst : e.src;
+      const centerLbl = isSrcCenter ? e.src : e.dst;
+      if (nodeMap.get(centerNorm)) nodeMap.get(centerNorm).label = centerLbl;
+      if (!otherId || otherId === centerNorm) return;
+
+      let kind = "artist";
+      if (e.dst_kind === "label" || e.type.includes("label")) kind = "label";
+      else if (e.type.includes("member") || e.type.includes("side_project")) kind = "member";
+
+      if (!nodeMap.has(otherId)) {
+        const ang = (nodeMap.size * 2.39996) % (Math.PI * 2);
+        const rad = 110 + (nodeMap.size % 3) * 35;
+        nodeMap.set(otherId, {
+          id: otherId, label: otherLbl, kind,
+          x: Math.cos(ang) * rad, y: Math.sin(ang) * rad, vx: 0, vy: 0,
+          r: kind === "label" ? 11 : 10,
+        });
+      }
+      edges.push({ src: centerNorm, dst: otherId, type: e.type, kind });
+    });
+
+    (graph.session_neighbors || []).slice(0, 8).forEach(sn => {
+      if (!nodeMap.has(sn.artist_norm)) {
+        const ang = (nodeMap.size * 2.39996) % (Math.PI * 2);
+        nodeMap.set(sn.artist_norm, {
+          id: sn.artist_norm, label: sn.artist, kind: "session",
+          x: Math.cos(ang) * 145, y: Math.sin(ang) * 145, vx: 0, vy: 0, r: 10,
+        });
+      }
+      edges.push({ src: centerNorm, dst: sn.artist_norm, type: `session ${(sn.cosine * 100).toFixed(0)}%`, kind: "session" });
+    });
+
+    const nodes = Array.from(nodeMap.values());
+    nodesRef.current = nodes;
+    edgesRef.current = edges;
+
+    let rafId;
+    let tick = 0;
+
+    function stepAndDraw() {
+      const cv = cvRef.current;
+      if (!cv) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.parentElement.clientWidth || 720;
+      const h = cv.parentElement.clientHeight || 340;
+      if (cv.width !== Math.round(w * dpr)) cv.width = Math.round(w * dpr);
+      if (cv.height !== Math.round(h * dpr)) cv.height = Math.round(h * dpr);
+
+      // Lightweight spring-repulsion physics (settles cleanly within ~120 frames)
+      if (tick < 140) {
+        for (let i = 0; i < nodes.length; i++) {
+          const a = nodes[i];
+          if (a.kind === "center") { a.x = 0; a.y = 0; continue; }
+          // Repulsion
+          for (let j = 0; j < nodes.length; j++) {
+            if (i === j) continue;
+            const b = nodes[j];
+            const dx = a.x - b.x, dy = a.y - b.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            const rep = 1900 / (dist * dist);
+            a.vx += (dx / dist) * rep;
+            a.vy += (dy / dist) * rep;
+          }
+          // Spring to center
+          const targetR = a.kind === "member" ? 95 : a.kind === "label" ? 120 : 145;
+          const dc = Math.hypot(a.x, a.y) || 1;
+          const pull = (dc - targetR) * 0.04;
+          a.vx -= (a.x / dc) * pull;
+          a.vy -= (a.y / dc) * pull;
+          // Keep inside viewport vertically
+          a.vy -= a.y * 0.012;
+        }
+        for (const n of nodes) {
+          if (n.kind === "center") continue;
+          n.vx *= 0.82; n.vy *= 0.82;
+          n.x = Math.max(-w / 2 + 55, Math.min(w / 2 - 55, n.x + n.vx));
+          n.y = Math.max(-h / 2 + 26, Math.min(h / 2 - 26, n.y + n.vy));
+        }
+        tick++;
+      }
+
+      const ctx = cv.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = "#0a0e17";
+      ctx.fillRect(0, 0, w, h);
+
+      const cx = w / 2, cy = h / 2;
+      const byId = new Map(nodes.map(n => [n.id, n]));
+
+      // Edges
+      for (const e of edges) {
+        const u = byId.get(e.src), v = byId.get(e.dst);
+        if (!u || !v) continue;
+        const isHot = hoverRef.current === v.id;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(cx + u.x, cy + u.y);
+        ctx.lineTo(cx + v.x, cy + v.y);
+        if (e.kind === "label") { ctx.strokeStyle = "#10b981"; ctx.setLineDash([5, 4]); }
+        else if (e.kind === "member") { ctx.strokeStyle = "#a855f7"; ctx.setLineDash([]); }
+        else if (e.kind === "session") { ctx.strokeStyle = "#f59e0b"; ctx.setLineDash([2, 3]); }
+        else { ctx.strokeStyle = "#3b82f6"; ctx.setLineDash([]); }
+        ctx.globalAlpha = isHot ? 0.95 : 0.42;
+        ctx.lineWidth = isHot ? 2.2 : 1.2;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Nodes & labels
+      ctx.font = "11px -apple-system, system-ui, sans-serif";
+      ctx.textAlign = "center";
+      for (const n of nodes) {
+        const x = cx + n.x, y = cy + n.y;
+        const isH = hoverRef.current === n.id;
+        const col = n.kind === "center" ? "#6366f1" : n.kind === "label" ? "#10b981" : n.kind === "member" ? "#a855f7" : n.kind === "session" ? "#f59e0b" : "#3b82f6";
+
+        if (n.kind === "center") {
+          ctx.beginPath(); ctx.arc(x, y, 22, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(99,102,241,0.22)"; ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(x, y, isH ? n.r + 2 : n.r, 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.strokeStyle = isH || n.kind === "center" ? "#ffffff" : "#0b0e14";
+        ctx.lineWidth = isH || n.kind === "center" ? 2 : 1.2;
+        ctx.stroke();
+
+        ctx.fillStyle = isH || n.kind === "center" ? "#ffffff" : "#cbd5e1";
+        ctx.fillText(n.label.length > 22 ? n.label.slice(0, 20) + "…" : n.label, x, y + n.r + 13);
+      }
+
+      if (tick < 140) rafId = requestAnimationFrame(stepAndDraw);
+    }
+
+    const cvEl = cvRef.current;
+    const onRedraw = () => stepAndDraw();
+    if (cvEl) cvEl.addEventListener("redraw", onRedraw);
+    rafId = requestAnimationFrame(stepAndDraw);
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (cvEl) cvEl.removeEventListener("redraw", onRedraw);
+    };
+  }, [graph]);
+
+  function findNode(e) {
+    const cv = cvRef.current;
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left - r.width / 2;
+    const my = e.clientY - r.top - r.height / 2;
+    for (const n of nodesRef.current) {
+      if (Math.hypot(n.x - mx, n.y - my) <= n.r + 6) return n;
+    }
+    return null;
+  }
+
+  return (
+    <div className="relative rounded-lg border border-slate-800 overflow-hidden" style={{ height: 340 }}>
+      <canvas
+        ref={cvRef}
+        className="w-full h-full cursor-pointer"
+        onMouseMove={e => {
+          const hit = findNode(e);
+          const next = hit ? hit.id : null;
+          if (hoverRef.current !== next) {
+            hoverRef.current = next;
+            // Quick static redraw on hover
+            const cv = cvRef.current;
+            if (cv) cv.dispatchEvent(new Event("redraw"));
+          }
+        }}
+        onClick={e => {
+          const hit = findNode(e);
+          if (hit && hit.kind !== "center" && hit.kind !== "label") {
+            onSelectArtist(hit.label);
+          }
+        }}
+      />
+      <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap gap-3 text-[11px] text-slate-400 bg-slate-950/80 px-2.5 py-1 rounded border border-slate-800">
+        <span>🟣 Center Artist</span>
+        <span>🔵 Scene Peer</span>
+        <span>🟪 Band Member</span>
+        <span>🟢 Indie Label</span>
+        <span>🟡 12y Session Flow</span>
+        <span className="text-slate-300">· Click any artist node to recenter</span>
+      </div>
+    </div>
+  );
+}
 
 export default function SceneLab() {
   const [lab, setLab] = useState(null);
@@ -12,18 +219,18 @@ export default function SceneLab() {
   }, []);
 
   async function loadGraph(name) {
+    setArtistQuery(name);
     const res = await fetch(`/api/scene-graph?artist=${encodeURIComponent(name)}`).then(r => r.json());
     setGraph(res);
   }
 
   return (
     <div className="space-y-4">
-      {/* Interactive Scene Genealogy & Session Item2Vec Inspector */}
       <div className="rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold flex items-center gap-2"><GitBranch className="w-4 h-4 text-indigo-400" /> Scene Genealogy &amp; Personal Session Neighbors</h2>
-            <p className="text-xs text-slate-400">Explore MusicBrainz band members, labels, ListenBrainz peers, and your 12-year Session Item2Vec flow.</p>
+            <h2 className="text-sm font-semibold flex items-center gap-2"><GitBranch className="w-4 h-4 text-indigo-400" /> Visual Scene Genealogy &amp; Session Flow</h2>
+            <p className="text-xs text-slate-400">Interactive force-directed graph of MusicBrainz members/labels, ListenBrainz peers, and your 12-year Session Item2Vec neighbors.</p>
           </div>
           <form onSubmit={e => { e.preventDefault(); loadGraph(artistQuery); }} className="flex items-center gap-1.5">
             <input value={artistQuery} onChange={e => setArtistQuery(e.target.value)} className="text-xs px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 text-slate-100 w-52" placeholder="Artist name..." />
@@ -31,18 +238,20 @@ export default function SceneLab() {
           </form>
         </div>
 
+        {graph && <ForceGraphCanvas graph={graph} onSelectArtist={loadGraph} />}
+
         {graph && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
             <div className="space-y-1.5">
-              <div className="text-xs font-medium text-indigo-300">12-Year Session Item2Vec Neighbors (Your Listening Flow)</div>
+              <div className="text-xs font-medium text-amber-300">12-Year Session Item2Vec Neighbors (Your Listening Flow)</div>
               {graph.session_neighbors.length === 0 ? (
                 <div className="text-xs text-slate-500">Not enough sessions for this artist yet.</div>
               ) : (
                 <div className="grid grid-cols-2 gap-1.5">
                   {graph.session_neighbors.map(n => (
-                    <button key={n.artist_norm} onClick={() => { setArtistQuery(n.artist); loadGraph(n.artist); }} className="text-left p-2 rounded bg-slate-900/80 border border-slate-800 hover:border-indigo-500 text-xs flex items-center justify-between">
+                    <button key={n.artist_norm} onClick={() => loadGraph(n.artist)} className="text-left p-2 rounded bg-slate-900/80 border border-slate-800 hover:border-amber-500 text-xs flex items-center justify-between">
                       <span className="truncate font-medium">{n.artist}</span>
-                      <span className="font-mono text-emerald-400 ml-2">{(n.cosine * 100).toFixed(0)}%</span>
+                      <span className="font-mono text-amber-400 ml-2">{(n.cosine * 100).toFixed(0)}%</span>
                     </button>
                   ))}
                 </div>
@@ -51,12 +260,16 @@ export default function SceneLab() {
 
             <div className="space-y-1.5">
               <div className="text-xs font-medium text-emerald-300">Scene Graph Edges ({graph.edges.length})</div>
-              <div className="max-h-56 overflow-y-auto space-y-1 pr-1">
+              <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
                 {graph.edges.map((e, i) => (
-                  <div key={i} className="text-xs px-2.5 py-1.5 rounded bg-slate-900/80 border border-slate-800 flex items-center justify-between gap-2">
+                  <button
+                    key={i}
+                    onClick={() => e.dst_kind !== "label" && loadGraph(e.dst)}
+                    className="w-full text-left text-xs px-2.5 py-1.5 rounded bg-slate-900/80 border border-slate-800 hover:border-emerald-500/60 flex items-center justify-between gap-2"
+                  >
                     <span className="truncate"><span className="text-slate-400">{e.src}</span> → <strong className="text-slate-100">{e.dst}</strong></span>
                     <span className="text-[11px] font-mono text-slate-400 shrink-0">{e.type}</span>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -64,7 +277,6 @@ export default function SceneLab() {
         )}
       </div>
 
-      {/* 12-Year Listening Lab */}
       {lab && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5">

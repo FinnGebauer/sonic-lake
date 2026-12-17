@@ -6,18 +6,18 @@ Tracked ideas for future iterations after v0.4 (Phases 1–4 complete).
 
 ## High-Priority Next Picks (User-Flagged)
 
-- [ ] **Interactive Visual Scene Genealogy Graph (Force-Directed Canvas / D3)**
-  - Replace the edge list in `SceneLab.jsx` with a clickable force-directed network graph (nodes colored by artist / band member / producer / indie label).
-  - Clicking any node expands its 2-hop musical family tree visually and lets you preview or queue albums straight from the graph.
-- [ ] **Active Negative Feedback from `dismissed` Records**
-  - Currently `POST /api/triage` with `status="dismissed"` writes permanently to DuckDB `app_state.user_triage` and immediately hides those albums from all future recommendations and vibe searches.
-  - **Next upgrade:** Use dismissed albums/artists as **explicit negative vectors** — e.g. Rocchio vector subtraction in CLAP 512-D space ($\mathbf{q}_{\text{taste}} = \mathbf{v}_{\text{pos}} - \beta\,\mathbf{v}_{\text{neg}}$), negative personalization dampening in Scene Graph PPR (automatically demoting noisy neighborhoods like *Paramore → Hoobastank/Yellowcard*), and negative labels for a supervised LightGBM Stage 2 meta-ranker once ~50–100 triage actions accumulate.
+- [x] **Interactive Visual Scene Genealogy Graph (Force-Directed Canvas)** *(Shipped in v0.5!)*
+  - Interactive 60fps force-directed canvas in `SceneLab.jsx` (Artist / Scene Peer / Band Member / Indie Label / 12y Session Flow nodes; click any artist to recenter & expand).
+- [x] **Constellation Connection Rays & Star Search on Sonic Universe** *(Shipped in v0.5!)*
+  - Toggleable 512-D CLAP (solid indigo), Scene Graph (dashed emerald), and Session Item2Vec (dotted amber) rays + live star search & hop-to-neighbor inspector.
+- [x] **Active Negative Feedback from `dismissed` Records (Rocchio Subtraction + Bridge Dampening)** *(Shipped in v0.5!)*
+  - `ml/ranker.py` immediately subtracts the mean CLAP vector of dismissed albums ($\text{sim}_{\text{pos}} - 0.35\,\text{sim}_{\text{dismissed}}$) and dampens Scene Graph bridges whose neighbors you dismiss.
+  - *Future upgrade:* Supervised LightGBM meta-ranker once ~50–100 triage actions accumulate.
 - [ ] **Filter Disbanded Bands & Deceased Artists Out of Live Concert Wishlist**
   - Enrich top `mart_concerts_crossover` artists with MusicBrainz `life-span.ended` (`true`/`false`) and `life-span.end` dates.
   - Add an **"Active / Touring Only"** toggle on the Live Concert Wishlist so disbanded acts (*mewithoutYou, BROCKHAMPTON, Dogleg*) or deceased artists (*Elliott Smith*) don't crowd out bands you can actually go see live!
-- [ ] **2027+ Year Rollover Polish**
-  - `ingest_listenbrainz.py --incremental`, `ingest_musicdb.py` (all numeric tabs `k.isdigit()`), and `mart_taste_drift` already roll over into 2027 automatically.
-  - Make `crawl_scene_graph.py` use `datetime.date.today().year` dynamically instead of hardcoded `max_year=2026`, update temporal holdout eval windows (`<= 2025 → predict 2026–2027`), and add the `2027` Spotify playlist ID to `musicdb.py`.
+- [x] **2027+ Year Rollover (Dynamic Year Ceiling)** *(Shipped in v0.5!)*
+  - `crawl_scene_graph.py` now uses `datetime.date.today().year` dynamically. *(Remaining when Jan 2027 hits: add your `Best of 2027` Spotify playlist ID to `musicdb.py`.)*
 
 ---
 

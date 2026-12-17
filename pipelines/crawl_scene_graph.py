@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import json
 import os
 import re
@@ -405,7 +406,10 @@ def crawl_lb_similar_artists(seeds: list[dict]) -> list[dict]:
     return out
 
 
-def is_clean_album(alb: dict, min_year: int = 1985, max_year: int = 2026) -> bool:
+CURRENT_YEAR = datetime.date.today().year
+
+
+def is_clean_album(alb: dict, min_year: int = 1985, max_year: int = CURRENT_YEAR) -> bool:
     if alb.get("album_type") != "album":
         return False
     if (alb.get("total_tracks") or 0) < 6:
@@ -422,7 +426,7 @@ def crawl_spotify_catalog(
     target_artists: list[tuple[str, float, str]],
     labels: list[str],
     min_year: int = 1985,
-    max_year: int = 2026,
+    max_year: int = CURRENT_YEAR,
 ) -> list[dict]:
     """Expand top scene artists + indie label vaults into 3,000–5,000 clean studio albums."""
     catalog: dict[tuple[str, str], dict] = {}
@@ -519,8 +523,8 @@ def crawl_spotify_catalog(
     artist_cache_file.write_text(json.dumps(artist_cache))
 
     # 3B: Indie Label Vaults across 3 era slices
-    console.print(f"[cyan]Step 4/4: Crate-digging {len(labels)} indie labels across 1985–2026...[/cyan]")
-    era_slices = [(1985, 2004), (2005, 2017), (2018, 2026)]
+    console.print(f"[cyan]Step 4/4: Crate-digging {len(labels)} indie labels across 1985–{CURRENT_YEAR}...[/cyan]")
+    era_slices = [(1985, 2004), (2005, 2017), (2018, CURRENT_YEAR)]
     for lbl in labels:
         for y0, y1 in era_slices:
             res = sp.get("search", {"q": f'label:"{lbl}" year:{y0}-{y1}', "type": "album", "limit": 50})

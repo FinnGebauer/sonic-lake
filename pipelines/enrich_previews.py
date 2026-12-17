@@ -155,6 +155,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Cache Deezer cover art and 30s track previews")
     parser.add_argument("--limit", type=int, default=2500, help="Max albums to enrich in this run")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent HTTP workers")
+    parser.add_argument("--unheard-only", action="store_true", help="Prioritize strictly unheard external catalog albums")
     args = parser.parse_args()
 
     BRONZE_DIR.mkdir(parents=True, exist_ok=True)
@@ -164,30 +165,41 @@ def main() -> None:
             existing[row["canonical_album_key"]] = row
 
     con = duckdb.connect(str(DB_PATH), read_only=True)
-    # Prioritize: (1) MusicDB albums, (2) Top engaged ListenBrainz albums, (3) Unheard External Catalog
     targets: list[tuple[str, str, str]] = []
     seen_keys: set[str] = set()
 
-    for r in con.execute("""
-        select canonical_album_key, artist, album
-        from main_gold.mart_album_engagement
-        where in_musicdb or total_plays >= 25
-        order by is_favorite desc, in_musicdb desc, total_plays desc
-    """).fetchall():
-        if r[0] not in seen_keys:
-            seen_keys.add(r[0])
-            targets.append((r[0], r[1], r[2]))
-
-    cat_path = BRONZE_DIR / "raw_catalog_albums.parquet"
-    if cat_path.exists():
-        for r in con.execute(f"""
+    if not args.unheard_only:
+        for r in con.execute("""
             select canonical_album_key, artist, album
-            from read_parquet('{cat_path}')
-            order by graph_score desc, popularity desc
+            from main_gold.mart_album_engagement
+            where in_musicdb or total_plays >= 25
+            order by is_favorite desc, in_musicdb desc, total_plays desc
         """).fetchall():
             if r[0] not in seen_keys:
                 seen_keys.add(r[0])
                 targets.append((r[0], r[1], r[2]))
+
+    if args.unheard_only:
+        for r in con.execute("""
+            select canonical_album_key, artist, album
+            from main_gold.mart_unheard_candidates
+            where is_unheard_album
+            order by is_brand_new_artist desc, graph_score desc, popularity desc
+        """).fetchall():
+            if r[0] not in seen_keys:
+                seen_keys.add(r[0])
+                targets.append((r[0], r[1], r[2]))
+    else:
+        cat_path = BRONZE_DIR / "raw_catalog_albums.parquet"
+        if cat_path.exists():
+            for r in con.execute(f"""
+                select canonical_album_key, artist, album
+                from read_parquet('{cat_path}')
+                order by graph_score desc, popularity desc
+            """).fetchall():
+                if r[0] not in seen_keys:
+                    seen_keys.add(r[0])
+                    targets.append((r[0], r[1], r[2]))
     con.close()
 
     todo = [t for t in targets if t[0] not in existing][: args.limit]

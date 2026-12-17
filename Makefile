@@ -1,7 +1,7 @@
-.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights
+.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend
 
 setup:
-	uv sync
+	uv sync --extra ml
 
 ingest-musicdb:
 	uv run python pipelines/ingest_musicdb.py --sheets-json /tmp/musicdb_sheets.json
@@ -23,3 +23,18 @@ dbt:
 
 insights:
 	uv run python pipelines/report_insights.py
+
+ppr:
+	uv run python ml/graph_ppr.py
+
+item2vec:
+	uv run python ml/train_item2vec.py
+
+clap:
+	uv run python ml/embed_clap.py --limit 2500
+
+eval:
+	uv run python ml/eval.py
+
+recommend:
+	uv run python ml/ranker.py recommend --era backlog --brand-new-artists --top 15

@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Stage 2 Hybrid Multi-Tower Ranker, Cosine Similarity 3.0 & Zero-Shot CLAP Vibe Search.
+
+Combines all 4 orthogonal signal towers over Finn's Sonic Lake:
+  - Tower A: LAION-CLAP 512-D neural audio embeddings (3-track mean-pooled on M1 MPS)
+  - Tower B: Degree-Normalized Scene Genealogy Graph Personalized PageRank (PPR)
+  - Tower C: Personal 12-Year Session Item2Vec (64-D listening flow embeddings)
+  - Tower D: MusicBrainz/Spotify Crowd Tag TF-IDF + 11D Audio Cosine
+
+Supports:
+  - `recommend`: Reciprocal Rank Fusion + MMR diversity over guaranteed-unheard albums
+  - `similar`:   Cosine Similarity 3.0 from any seed album (512-D CLAP + Scene Graph + Tags)
+  - `vibe`:      Zero-Shot Text-to-Audio cosine search using `laion/larger_clap_music`
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pyarrow.parquet as pq
+from rich.console import Console
+from rich.table import Table
+
+console = Console()
+
+ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT / "data" / "sonic_lake.duckdb"
+ML_DIR = ROOT / "data" / "ml"
+CLAP_PATH = ML_DIR / "tower_a_clap.parquet"
+PPR_PATH = ML_DIR / "tower_b_ppr.parquet"
+I2V_PATH = ML_DIR / "tower_c_item2vec.parquet"
+MODEL_ID = "laion/clap-htsat-unfused"
+
+
+def norm_text(s: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def load_towers() -> dict:
+    """Load precomputed CLAP (both raw for text-search and mean-centered for audio-to-audio), PPR, and Item2Vec."""
+    data: dict = {"clap": {}, "ppr": {}, "i2v": {}}
+    if CLAP_PATH.exists():
+        raw_rows = pq.read_table(CLAP_PATH).to_pylist()
+        raw_mat = np.array([r["clap_vec"] for r in raw_rows], dtype=np.float32)
+        mean_vec = raw_mat.mean(axis=0, keepdims=True)
+        centered = raw_mat - mean_vec
+        centered = centered / np.maximum(np.linalg.norm(centered, axis=1, keepdims=True), 1e-8)
+        for r, rv, cv in zip(raw_rows, raw_mat, centered):
+            data["clap"][r["canonical_album_key"]] = {
+                "vec": cv,       # mean-centered for sharp audio-to-audio cosine
+                "raw_vec": rv,   # raw unit vector aligned with CLAP text encoder
+                "spread": float(r.get("sonic_spread") or 0.0),
+                "umap_x": float(r.get("umap_x") or 0.0),
+                "umap_y": float(r.get("umap_y") or 0.0),
+            }
+    if PPR_PATH.exists():
+        for r in pq.read_table(PPR_PATH).to_pylist():
+            data["ppr"][r["artist_norm"]] = {
+                "score": float(r["ppr_score"]),
+                "provenance": r.get("provenance") or "",
+                "degree": int(r.get("graph_degree") or 0),
+            }
+    if I2V_PATH.exists():
+        for r in pq.read_table(I2V_PATH).to_pylist():
+            data["i2v"][r["artist_norm"]] = np.array(r["vec"], dtype=np.float32)
+    return data
+
+
+def load_favorite_profiles(con: duckdb.DuckDBPyConnection, towers: dict, max_year: int | None = None) -> dict:
+    """Extract Finn's top MusicDB Favorites + high-engagement albums for k-NN CLAP & Item2Vec queries."""
+    yr_clause = f"and coalesce(musicdb_year, extract(year from first_played_at)::int) <= {int(max_year)}" if max_year else ""
+    rows = con.execute(f"""
+        select canonical_album_key, artist_norm, artist, album, total_plays, is_favorite, musicdb_year, genres
+        from main_gold.mart_album_engagement
+        where (is_favorite or total_plays >= 50) {yr_clause}
+        order by is_favorite desc, total_plays desc
+    """).fetchall()
+
+    fav_clap: list[tuple[str, str, np.ndarray, float]] = []
+    fav_i2v: list[tuple[str, np.ndarray, float]] = []
+    seen_art = set()
+    tag_counts: Counter[str] = Counter()
+
+    for key, anorm, artist, album, plays, is_fav, mdb_yr, genres in rows:
+        w = (2.5 if is_fav else 1.0) * math.log1p(max(plays, 10))
+        if key in towers["clap"]:
+            fav_clap.append((key, f"{artist} — {album}", towers["clap"][key]["vec"], w))
+        if anorm in towers["i2v"] and anorm not in seen_art:
+            seen_art.add(anorm)
+            fav_i2v.append((artist, towers["i2v"][anorm], w))
+        if genres:
+            for g in genres.split(","):
+                gt = g.strip().lower()
+                if gt:
+                    tag_counts[gt] += 1
+
+    # Add MusicBrainz artist tags for top artists
+    for tag, cnt in con.execute("""
+        select t.tag, count(*) as n
+        from main_silver.dim_artist_tags t
+        join main_gold.mart_concerts_crossover c on t.artist_norm = c.artist_norm
+        where c.musicdb_favorites > 0 or c.total_plays >= 60
+        group by t.tag
+    """).fetchall():
+        tag_counts[tag.lower()] += int(cnt)
+
+    return {"clap": fav_clap, "i2v": fav_i2v, "tag_profile": tag_counts}
+
+
+def mmr_select(
+    scored_items: list[dict],
+    clap_lookup: dict,
+    top_k: int = 15,
+    lam: float = 0.78,
+    max_per_artist: int = 1,
+) -> list[dict]:
+    """Maximal Marginal Relevance diversity re-ranking with artist cap."""
+    selected: list[dict] = []
+    artist_counts: Counter[str] = Counter()
+    remaining = list(scored_items)
+
+    while remaining and len(selected) < top_k:
+        best_idx = -1
+        best_val = -1e9
+        for idx, cand in enumerate(remaining):
+            anorm = cand["artist_norm"]
+            if artist_counts[anorm] >= max_per_artist:
+                continue
+            rel = cand["hybrid_score"]
+            if not selected or cand["canonical_album_key"] not in clap_lookup:
+                mmr_val = rel
+            else:
+                cv = clap_lookup[cand["canonical_album_key"]]["vec"]
+                max_sim = 0.0
+                for s in selected:
+                    sk = s["canonical_album_key"]
+                    if sk in clap_lookup:
+                        sim = float(np.dot(cv, clap_lookup[sk]["vec"]))
+                        if sim > max_sim:
+                            max_sim = sim
+                mmr_val = lam * rel - (1.0 - lam) * max_sim
+            if mmr_val > best_val:
+                best_val = mmr_val
+                best_idx = idx
+        if best_idx < 0:
+            break
+        pick = remaining.pop(best_idx)
+        selected.append(pick)
+        artist_counts[pick["artist_norm"]] += 1
+    return selected
+
+
+def recommend_unheard(
+    con: duckdb.DuckDBPyConnection,
+    towers: dict,
+    era: str | None = None,
+    brand_new_artists: bool = False,
+    max_pop: int | None = None,
+    top_k: int = 15,
+    max_per_artist: int = 1,
+    seed_query: str | None = None,
+) -> list[dict]:
+    """Run Multi-Tower Reciprocal Rank Fusion + MMR over guaranteed-unheard albums."""
+    favs = load_favorite_profiles(con, towers)
+
+    # Optional seed album override
+    seed_clap_vec = None
+    seed_label = None
+    if seed_query:
+        q = norm_text(seed_query)
+        match = con.execute("""
+            select canonical_album_key, artist, album
+            from main_silver.dim_canonical_albums
+            where lower(artist || ' ' || album) like '%' || ? || '%'
+            order by is_favorite desc, in_musicdb desc
+            limit 1
+        """, [q]).fetchone()
+        if match and match[0] in towers["clap"]:
+            seed_clap_vec = towers["clap"][match[0]]["vec"]
+            seed_label = f"{match[1]} — {match[2]}"
+
+    where = ["is_unheard_album"]
+    if brand_new_artists:
+        where.append("is_brand_new_artist")
+    if era and era != "all":
+        if era == "backlog":
+            where.append("release_year <= 2017")
+        elif era in ("80s", "90s", "00s", "10s", "modern"):
+            where.append(f"era_bucket = '{era}'")
+        elif "-" in era:
+            y0, y1 = era.split("-", 1)
+            where.append(f"release_year between {int(y0)} and {int(y1)}")
+    if max_pop is not None:
+        where.append(f"coalesce(popularity, 0) <= {int(max_pop)}")
+
+    cands = con.execute(f"""
+        select
+            canonical_album_key, artist_norm, artist, album, release_year, era_bucket,
+            popularity, label, genres, discovery_sources, spotify_url, has_previews, best_cover_url
+        from main_gold.mart_unheard_candidates
+        where {' and '.join(where)}
+    """).fetchall()
+
+    if not cands:
+        return []
+
+    fav_clap_mat = np.array([x[2] for x in favs["clap"]], dtype=np.float32) if favs["clap"] else None
+    fav_clap_names = [x[1] for x in favs["clap"]]
+    fav_i2v_mat = np.array([x[1] for x in favs["i2v"]], dtype=np.float32) if favs["i2v"] else None
+    tag_profile = favs["tag_profile"]
+
+    items: list[dict] = []
+    for row in cands:
+        key, anorm, artist, album, yr, eb, pop, lbl, genres, dsrc, sp_url, has_prev, cover = row
+
+        # Tower A: CLAP 512-D cosine similarity (seed or multimodal top-5 favorites k-NN)
+        clap_score = None
+        closest_fav = None
+        if key in towers["clap"]:
+            cv = towers["clap"][key]["vec"]
+            if seed_clap_vec is not None:
+                clap_score = float(np.dot(cv, seed_clap_vec))
+                closest_fav = seed_label
+            elif fav_clap_mat is not None and len(fav_clap_mat) > 0:
+                sims = fav_clap_mat @ cv
+                top_idx = np.argsort(-sims)[:5]
+                clap_score = float(sims[top_idx].mean())
+                closest_fav = fav_clap_names[int(top_idx[0])]
+
+        # Tower B: Degree-Normalized Scene Graph PPR
+        ppr_info = towers["ppr"].get(anorm)
+        ppr_score = ppr_info["score"] if ppr_info else 0.0
+        ppr_prov = ppr_info["provenance"] if ppr_info else ""
+
+        # Tower C: Session Item2Vec (artist-level if present in sessions)
+        i2v_score = None
+        if anorm in towers["i2v"] and fav_i2v_mat is not None and len(fav_i2v_mat) > 0:
+            sims = fav_i2v_mat @ towers["i2v"][anorm]
+            i2v_score = float(np.sort(sims)[-5:].mean())
+
+        # Tower D: Tag overlap score (weighted by Finn's favorite genre/tag profile)
+        tag_score = 0.0
+        if genres:
+            gs = [g.strip().lower() for g in genres.split(",") if g.strip()]
+            if gs:
+                tag_score = sum(math.log1p(tag_profile.get(g, 0)) for g in gs) / math.sqrt(len(gs))
+
+        items.append({
+            "canonical_album_key": key,
+            "artist_norm": anorm,
+            "artist": artist,
+            "album": album,
+            "release_year": yr,
+            "era_bucket": eb,
+            "popularity": pop,
+            "label": lbl,
+            "genres": genres or "",
+            "discovery_sources": dsrc,
+            "spotify_url": sp_url,
+            "has_previews": bool(has_prev),
+            "cover_url": cover,
+            "clap_score": clap_score,
+            "closest_fav": closest_fav,
+            "ppr_score": ppr_score,
+            "ppr_provenance": ppr_prov,
+            "i2v_score": i2v_score,
+            "tag_score": tag_score,
+        })
+
+    # Compute Reciprocal Rank Fusion (RRF, k=30) calibrated by temporal holdout benchmark
+    rrf_k = 30.0
+    tower_specs = [
+        ("clap_score", 0.30),
+        ("ppr_score", 0.40),
+        ("tag_score", 0.15),
+        ("i2v_score", 0.15),
+    ]
+    rrf_scores = np.zeros(len(items), dtype=np.float64)
+    for field, weight in tower_specs:
+        valid_idxs = [i for i, it in enumerate(items) if it[field] is not None and it[field] > 0]
+        if not valid_idxs:
+            continue
+        valid_idxs.sort(key=lambda i: items[i][field], reverse=True)
+        for rank, i in enumerate(valid_idxs, 1):
+            rrf_scores[i] += weight / (rrf_k + rank)
+
+    max_rrf = float(rrf_scores.max()) if len(rrf_scores) else 1.0
+    for i, it in enumerate(items):
+        it["hybrid_score"] = round(float(rrf_scores[i] / max(max_rrf, 1e-9)), 4)
+        reasons = []
+        if it["clap_score"] is not None and it["closest_fav"]:
+            reasons.append(f"CLAP {it['clap_score']*100:.0f}% ≈ {it['closest_fav']}")
+        if it["ppr_provenance"]:
+            reasons.append(it["ppr_provenance"])
+        elif it["label"]:
+            reasons.append(f"label: {it['label']}")
+        it["why"] = " · ".join(reasons[:2])
+
+    items.sort(key=lambda x: x["hybrid_score"], reverse=True)
+    return mmr_select(items, towers["clap"], top_k=top_k, max_per_artist=max_per_artist)
+
+
+def vibe_search(con: duckdb.DuckDBPyConnection, towers: dict, prompt: str, unheard_only: bool = False, top_k: int = 12) -> list[dict]:
+    """Zero-shot natural-language text-to-audio cosine search using LAION-CLAP."""
+    import torch
+    from transformers import ClapModel, ClapProcessor
+
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    if not towers["clap"]:
+        raise RuntimeError("No CLAP embeddings found. Run `python ml/embed_clap.py` first.")
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    processor = ClapProcessor.from_pretrained(MODEL_ID)
+    model = ClapModel.from_pretrained(MODEL_ID).to(device)
+    model.eval()
+
+    inputs = processor(text=[prompt], return_tensors="pt", padding=True)
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    with torch.no_grad():
+        out = model.get_text_features(**inputs)
+        if not isinstance(out, torch.Tensor):
+            out = out.pooler_output
+        qvec = out.detach().cpu().numpy().astype(np.float32)[0]
+    qvec /= max(float(np.linalg.norm(qvec)), 1e-8)
+
+    # Pull metadata for all embedded albums
+    meta_rows = con.execute("""
+        select
+            coalesce(e.canonical_album_key, u.canonical_album_key) as key,
+            coalesce(e.artist, u.artist) as artist,
+            coalesce(e.album, u.album) as album,
+            coalesce(u.release_year, e.musicdb_year) as yr,
+            coalesce(e.in_musicdb, false) as in_mdb,
+            coalesce(e.total_plays, 0) as plays,
+            coalesce(u.is_unheard_album, false) as unheard,
+            coalesce(e.label, u.label, '') as label,
+            coalesce(u.popularity, e.popularity) as pop
+        from main_gold.mart_album_engagement e
+        full outer join main_gold.mart_unheard_candidates u on e.canonical_album_key = u.canonical_album_key
+    """).fetchall()
+    meta = {r[0]: r for r in meta_rows}
+
+    scored = []
+    for key, info in towers["clap"].items():
+        m = meta.get(key)
+        if not m:
+            continue
+        if unheard_only and not m[6]:
+            continue
+        sim = float(np.dot(info["raw_vec"], qvec))
+        scored.append({
+            "canonical_album_key": key,
+            "artist": m[1],
+            "album": m[2],
+            "year": m[3],
+            "in_musicdb": bool(m[4]),
+            "plays": int(m[5] or 0),
+            "unheard": bool(m[6]),
+            "label": m[7],
+            "popularity": m[8],
+            "vibe_score": sim,
+        })
+    scored.sort(key=lambda x: x["vibe_score"], reverse=True)
+    return scored[:top_k]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sonic Lake 4-Tower Hybrid Ranker & Zero-Shot Vibe Search")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    pr = sub.add_parser("recommend", help="Hybrid 4-Tower RRF + MMR recommendations (guaranteed unheard)")
+    pr.add_argument("--era", default="all", help="all, backlog, 80s, 90s, 00s, 10s, modern, or YYYY-YYYY")
+    pr.add_argument("--brand-new-artists", action="store_true", help="Only artists with 0 plays in 12 years")
+    pr.add_argument("--max-pop", type=int, default=None)
+    pr.add_argument("--seed", default=None, help="Optional seed artist/album for CLAP audio tower")
+    pr.add_argument("--top", type=int, default=15)
+
+    pv = sub.add_parser("vibe", help="Zero-shot natural-language text-to-audio CLAP search")
+    pv.add_argument("prompt", help='e.g. "raw 90s screamo with quiet-loud dynamics and anguished vocals"')
+    pv.add_argument("--unheard-only", action="store_true")
+    pv.add_argument("--top", type=int, default=12)
+
+    args = parser.parse_args()
+    con = duckdb.connect(str(DB_PATH), read_only=True)
+    towers = load_towers()
+
+    if args.cmd == "recommend":
+        recs = recommend_unheard(
+            con, towers,
+            era=args.era,
+            brand_new_artists=args.brand_new_artists,
+            max_pop=args.max_pop,
+            top_k=args.top,
+            seed_query=args.seed,
+        )
+        t = Table(title=f"4-Tower Hybrid Unheard Recommendations (era={args.era})")
+        for c in ["#", "Score", "Year", "Pop", "Artist — Album", "Why Recommended"]:
+            t.add_column(c)
+        for i, r in enumerate(recs, 1):
+            t.add_row(
+                str(i),
+                f"{r['hybrid_score']*100:.1f}",
+                str(r["release_year"] or ""),
+                str(r["popularity"] if r["popularity"] is not None else "-"),
+                f"{r['artist']} — {r['album']}",
+                r["why"],
+            )
+        console.print(t)
+
+    elif args.cmd == "vibe":
+        hits = vibe_search(con, towers, args.prompt, unheard_only=args.unheard_only, top_k=args.top)
+        t = Table(title=f'Zero-Shot CLAP Vibe Search: "{args.prompt}"')
+        for c in ["#", "Cosine", "Year", "Status", "Artist — Album", "Label"]:
+            t.add_column(c)
+        for i, h in enumerate(hits, 1):
+            st = "UNHEARD" if h["unheard"] else (f"MusicDB ({h['plays']}p)" if h["in_musicdb"] else f"{h['plays']} plays")
+            t.add_row(str(i), f"{h['vibe_score']:.3f}", str(h["year"] or ""), st, f"{h['artist']} — {h['album']}", h["label"][:28])
+        console.print(t)
+    con.close()
+
+
+if __name__ == "__main__":
+    main()

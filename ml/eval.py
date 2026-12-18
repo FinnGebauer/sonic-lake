@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Strict Temporal Holdout Evaluation Harness (Anti-Leakage Benchmark).
+"""Temporal Holdout Evaluation Harness (Evaluates the Real Shipped 4-Tower Ranker).
 
-Trains EVERY tower strictly on history <= 2024-12-31, then evaluates predicting
-Finn's 2025–2026 MusicDB Top-20 & high-engagement ListenBrainz discoveries
-(strictly albums with ZERO plays before 2025!).
+Trains Scene Graph PPR (`max_year=2024`), Session Item2Vec (`max_year=2024`), and favorite
+profiles (`max_year=2024`) strictly on history <= 2024-12-31, then invokes `ranker.score_candidates()`
+to evaluate predicting Finn's 2025–2026 MusicDB & high-engagement ListenBrainz discoveries.
 
-Benchmarks individual towers vs. the Hybrid Ensemble on:
-  - Recall@20 & Recall@50
-  - NDCG@10 & NDCG@20
-  - Artist Coverage@20
-  - Popularity-Bias Audit (Spearman correlation between predicted rank and Spotify popularity)
+Reports TWO slices explicitly:
+  1. Overall 2025–2026 Discoveries (all unheard albums, including returning artists)
+  2. Brand-New Artists Only (0 plays before 2025 — matches the default Crate Digger view,
+     where Tower C / Session Item2Vec is naturally silent)
+
+Note on candidate pool bias: the external catalog was crawled from current listening seeds,
+so this benchmark measures ranking lift within the crawled pool rather than unbiased global recall.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from rich.table import Table
 from scipy.stats import spearmanr
 
 import graph_ppr
+import ranker
 import train_item2vec
 
 console = Console()
@@ -52,12 +55,8 @@ def recall_at_k(ranked_keys: list[str], gt_set: set[str], k: int) -> float:
     return hits / len(gt_set)
 
 
-def eval_ranking(
-    name: str,
-    ranked_items: list[dict],
-    gt_weights: dict[str, float],
-) -> dict:
-    keys = [x["key"] for x in ranked_items]
+def eval_ranking(name: str, ranked_items: list[dict], gt_weights: dict[str, float]) -> dict:
+    keys = [x["canonical_album_key"] for x in ranked_items]
     gt_set = set(gt_weights.keys())
     r20 = recall_at_k(keys, gt_set, 20)
     r50 = recall_at_k(keys, gt_set, 50)
@@ -65,7 +64,6 @@ def eval_ranking(
     n20 = ndcg_at_k(keys, gt_weights, 20)
     cov20 = len({x["artist_norm"] for x in ranked_items[:20]})
 
-    # Popularity-Bias Audit: positive Spearman with (-rank) means model favors mainstream popularity
     pops = [x["popularity"] for x in ranked_items if x.get("popularity") is not None]
     ranks = [-i for i, x in enumerate(ranked_items) if x.get("popularity") is not None]
     pop_rho = float(spearmanr(ranks, pops).statistic) if len(pops) >= 10 else 0.0
@@ -83,11 +81,41 @@ def eval_ranking(
     }
 
 
+def print_slice_table(title: str, scored_items: list[dict], gt_weights: dict[str, float], clap_lookup: dict) -> None:
+    def rank_by(field: str) -> list[dict]:
+        return sorted(scored_items, key=lambda x: (x.get(field) if x.get(field) is not None else -1e9), reverse=True)
+
+    mmr_ranked = ranker.mmr_select(list(scored_items), clap_lookup, top_k=len(scored_items), max_per_artist=1)
+
+    results = [
+        eval_ranking("Baseline: Popularity Only", rank_by("popularity"), gt_weights),
+        eval_ranking("Tower A: CLAP 512-D (Centered)", rank_by("clap_score"), gt_weights),
+        eval_ranking("Tower B: Scene Graph PPR (<=2024)", rank_by("ppr_score"), gt_weights),
+        eval_ranking("Tower C: Session Item2Vec (<=2024)", rank_by("i2v_score"), gt_weights),
+        eval_ranking("Tower D: Genre/Tag Profile", rank_by("tag_score"), gt_weights),
+        eval_ranking("Shipped 4-Tower RRF (No Pop)", scored_items, gt_weights),
+        eval_ranking("Shipped 4-Tower RRF + MMR", mmr_ranked, gt_weights),
+    ]
+
+    tbl = Table(title=title)
+    for col in ["Model / Tower", "Recall@20", "Recall@50", "NDCG@10", "NDCG@20", "Artists@20", "Pop-Bias ρ"]:
+        tbl.add_column(col, justify="right" if col != "Model / Tower" else "left")
+    for r in results:
+        tbl.add_row(
+            r["tower"],
+            f"{r['recall_20']*100:.1f}%",
+            f"{r['recall_50']*100:.1f}%",
+            f"{r['ndcg_10']:.3f}",
+            f"{r['ndcg_20']:.3f}",
+            str(r["coverage_20"]),
+            f"{r['pop_bias_rho']:+.3f}",
+        )
+    console.print(tbl)
+
+
 def main() -> None:
     con = duckdb.connect(str(DB_PATH), read_only=True)
 
-    # 1. Ground truth: 2025–2026 MusicDB albums & high-engagement (>=20 plays) ListenBrainz discoveries
-    #    STRICTLY excluding any album played before 2025-01-01!
     pre25_keys = {
         r[0] for r in con.execute("""
             select distinct canonical_album_key
@@ -102,17 +130,18 @@ def main() -> None:
     }
     seen_before_2025 = pre25_keys | pre25_mdb
 
+    pre25_artists = {
+        r[0] for r in con.execute("""
+            select distinct artist_norm from main_silver.int_listening_sessions where listen_year <= 2024
+            union
+            select distinct artist_norm from main_silver.stg_musicdb_albums where musicdb_year <= 2024
+        """).fetchall()
+    }
+
     gt_rows = con.execute("""
         select
-            canonical_album_key,
-            artist_norm,
-            artist,
-            album,
-            is_favorite,
-            musicdb_rank,
-            musicdb_year,
-            total_plays,
-            popularity
+            canonical_album_key, artist_norm, artist, album,
+            is_favorite, musicdb_rank, musicdb_year, total_plays, popularity, genres, label
         from main_gold.mart_album_engagement
         where (in_musicdb and musicdb_year >= 2025)
            or (total_plays >= 25 and extract(year from first_played_at) >= 2025)
@@ -120,133 +149,102 @@ def main() -> None:
 
     gt_weights: dict[str, float] = {}
     pool_map: dict[str, dict] = {}
-    for key, anorm, artist, album, is_fav, mrank, myr, plays, pop in gt_rows:
+    for key, anorm, artist, album, is_fav, mrank, myr, plays, pop, genres, label in gt_rows:
         if key in seen_before_2025:
             continue
         rel = 3.0 if (is_fav or (mrank is not None and mrank <= 10)) else (2.0 if myr and myr >= 2025 else 1.5)
         gt_weights[key] = rel
         pool_map[key] = {
-            "key": key,
+            "canonical_album_key": key,
             "artist_norm": anorm,
             "artist": artist,
             "album": album,
             "popularity": pop,
+            "genres": genres or "",
+            "label": label or "",
+            "is_brand_new_artist_2025": anorm not in pre25_artists,
         }
 
-    # Add negative/distractor candidates: all 2025–2026 & unheard external catalog albums not played <= 2024
     neg_rows = con.execute("""
-        select canonical_album_key, artist_norm, artist, album, popularity
+        select canonical_album_key, artist_norm, artist, album, popularity, genres, label
         from main_gold.mart_unheard_candidates
         where is_unheard_album
     """).fetchall()
-    for key, anorm, artist, album, pop in neg_rows:
+    for key, anorm, artist, album, pop, genres, label in neg_rows:
         if key not in seen_before_2025 and key not in pool_map:
             pool_map[key] = {
-                "key": key,
+                "canonical_album_key": key,
                 "artist_norm": anorm,
                 "artist": artist,
                 "album": album,
                 "popularity": pop,
+                "genres": genres or "",
+                "label": label or "",
+                "is_brand_new_artist_2025": anorm not in pre25_artists,
             }
 
-    # Restrict evaluation pool to albums with CLAP embeddings so every tower is compared fairly on the exact same pool!
-    clap_lookup: dict[str, np.ndarray] = {}
-    if CLAP_PATH.exists():
-        raw_rows = pq.read_table(CLAP_PATH).to_pylist()
-        raw_mat = np.array([r["clap_vec"] for r in raw_rows], dtype=np.float32)
-        # Mean-center CLAP audio embeddings to remove narrow-cone anisotropy ("All-But-The-Top")
-        mean_vec = raw_mat.mean(axis=0, keepdims=True)
-        centered = raw_mat - mean_vec
-        centered = centered / np.maximum(np.linalg.norm(centered, axis=1, keepdims=True), 1e-8)
-        for r, cv in zip(raw_rows, centered):
-            clap_lookup[r["canonical_album_key"]] = cv
+    # Load CLAP vectors (mean-centered, identical to ranker.load_towers)
+    full_towers = ranker.load_towers()
+    clap_lookup = full_towers["clap"]
 
     eval_pool = [v for k, v in pool_map.items() if k in clap_lookup]
     eval_gt = {k: v for k, v in gt_weights.items() if k in clap_lookup}
-    console.rule("[bold cyan]Strict Temporal Holdout Evaluation (Train <= 2024 -> Predict 2025–2026)[/bold cyan]")
-    console.print(f"  Evaluation Pool: [bold]{len(eval_pool):,}[/bold] candidate albums | Positives (2025–2026 discoveries): [bold]{len(eval_gt):,}[/bold]")
+
+    cold_pool = [v for v in eval_pool if v["is_brand_new_artist_2025"]]
+    cold_gt = {k: v for k, v in eval_gt.items() if pool_map[k]["is_brand_new_artist_2025"]}
+
+    console.rule("[bold cyan]Temporal Holdout Evaluation (Train <= 2024 -> Predict 2025–2026)[/bold cyan]")
+    console.print(
+        f"  Overall Pool: [bold]{len(eval_pool):,}[/bold] albums | Positives: [bold]{len(eval_gt):,}[/bold]"
+    )
+    console.print(
+        f"  Brand-New Artists Slice (0 plays <=2024): [bold]{len(cold_pool):,}[/bold] albums | Positives: [bold]{len(cold_gt):,}[/bold]"
+    )
+    console.print(
+        "  [dim]Caveat: external catalog was crawled from current taste seeds; measures ranking lift within pool.[/dim]"
+    )
 
     if len(eval_gt) < 5:
-        console.print("[yellow]Too few embedded 2025–2026 positives yet — run embed_clap.py first![/yellow]")
+        console.print("[yellow]Too few embedded 2025–2026 positives — run embed_clap.py first![/yellow]")
+        con.close()
         return
 
-    # 2. Train <= 2024 Towers (ZERO post-2024 leakage!)
-    console.print("  Training <= 2024 Tower B (Degree-Normalized Scene Graph PPR)...")
+    console.print("  Training <= 2024 Tower B (Leak-Filtered Scene Graph PPR)...")
     ppr_rows = graph_ppr.run_ppr(con, max_year=2024)
-    ppr_map = {r["artist_norm"]: r["ppr_score"] for r in ppr_rows}
+    ppr_24 = {
+        r["artist_norm"]: {
+            "score": float(r["ppr_score"]),
+            "provenance": r.get("provenance") or "",
+            "degree": int(r.get("graph_degree") or 0),
+        }
+        for r in ppr_rows
+    }
 
     console.print("  Training <= 2024 Tower C (Session Item2Vec)...")
     sessions_24, _ = train_item2vec.load_sessions(con, max_year=2024, min_count=4)
     vocab_24, emb_24 = train_item2vec.train_item2vec(sessions_24, dim=64, epochs=10)
-    i2v_map = {a: emb_24[i] for i, a in enumerate(vocab_24)}
+    i2v_24 = {a: emb_24[i] for i, a in enumerate(vocab_24)}
 
-    # Pre-2025 favorites CLAP & Item2Vec profiles
-    fav_24 = con.execute("""
-        select canonical_album_key, artist_norm
-        from main_gold.mart_album_engagement
-        where (is_favorite and musicdb_year <= 2024)
-           or (total_plays >= 50 and extract(year from first_played_at) <= 2024)
-    """).fetchall()
-    fav_clap_24 = np.array([clap_lookup[k] for k, _ in fav_24 if k in clap_lookup], dtype=np.float32)
-    fav_i2v_24 = np.array([i2v_map[a] for _, a in fav_24 if a in i2v_map], dtype=np.float32)
+    towers_24 = {"clap": clap_lookup, "ppr": ppr_24, "i2v": i2v_24}
+    favs_24 = ranker.load_favorite_profiles(con, towers_24, max_year=2024)
 
-    # 11D Audio baseline (<= 2024 MusicDB mean vs candidate? Compare against popularity baseline!)
-    # Score every album in eval_pool across all towers
-    scores_pop: dict[str, float] = {}
-    scores_clap: dict[str, float] = {}
-    scores_ppr: dict[str, float] = {}
-    scores_i2v: dict[str, float] = {}
+    scored_all = ranker.score_candidates(eval_pool, towers=towers_24, favs=favs_24)
+    print_slice_table(
+        f"Slice 1: Overall 2025–2026 Discoveries (n={len(eval_pool)}, pos={len(eval_gt)})",
+        scored_all,
+        eval_gt,
+        clap_lookup,
+    )
 
-    for item in eval_pool:
-        k = item["key"]
-        an = item["artist_norm"]
-        scores_pop[k] = float(item["popularity"] or 0.0)
-
-        cv = clap_lookup[k]
-        sims = fav_clap_24 @ cv
-        scores_clap[k] = float(np.sort(sims)[-5:].mean())
-
-        scores_ppr[k] = float(ppr_map.get(an, 0.0))
-
-        if an in i2v_map and len(fav_i2v_24) > 0:
-            isims = fav_i2v_24 @ i2v_map[an]
-            scores_i2v[k] = float(np.sort(isims)[-5:].mean())
-        else:
-            scores_i2v[k] = 0.0
-
-    def rank_by(sc_map: dict[str, float]) -> list[dict]:
-        return sorted(eval_pool, key=lambda x: sc_map.get(x["key"], -1e9), reverse=True)
-
-    # Hybrid RRF across CLAP (centered) + PPR + Item2Vec (ZERO popularity!)
-    rrf_k = 30.0
-    rrf = {x["key"]: 0.0 for x in eval_pool}
-    for sc_map, w in [(scores_clap, 0.25), (scores_ppr, 0.45), (scores_i2v, 0.30)]:
-        ordered = [x["key"] for x in rank_by(sc_map) if sc_map[x["key"]] > 0]
-        for rank, key in enumerate(ordered, 1):
-            rrf[key] += w / (rrf_k + rank)
-
-    results = [
-        eval_ranking("Baseline: Popularity Only", rank_by(scores_pop), eval_gt),
-        eval_ranking("Tower A: CLAP 512-D (Centered k-NN)", rank_by(scores_clap), eval_gt),
-        eval_ranking("Tower B: Scene Graph PPR", rank_by(scores_ppr), eval_gt),
-        eval_ranking("Tower C: Session Item2Vec", rank_by(scores_i2v), eval_gt),
-        eval_ranking("Hybrid Ensemble (RRF, No Pop)", rank_by(rrf), eval_gt),
-    ]
-
-    tbl = Table(title="Temporal Holdout Benchmark (Train <= 2024 -> Predict 2025–2026)")
-    for col in ["Model / Tower", "Recall@20", "Recall@50", "NDCG@10", "NDCG@20", "Artists@20", "Pop-Bias ρ"]:
-        tbl.add_column(col, justify="right" if col != "Model / Tower" else "left")
-    for r in results:
-        tbl.add_row(
-            r["tower"],
-            f"{r['recall_20']*100:.1f}%",
-            f"{r['recall_50']*100:.1f}%",
-            f"{r['ndcg_10']:.3f}",
-            f"{r['ndcg_20']:.3f}",
-            str(r["coverage_20"]),
-            f"{r['pop_bias_rho']:+.3f}",
+    if len(cold_gt) >= 3:
+        scored_cold = ranker.score_candidates(cold_pool, towers=towers_24, favs=favs_24)
+        print_slice_table(
+            f"Slice 2: Brand-New Artists Only / Cold-Start (n={len(cold_pool)}, pos={len(cold_gt)})",
+            scored_cold,
+            cold_gt,
+            clap_lookup,
         )
-    console.print(tbl)
+
     con.close()
 
 

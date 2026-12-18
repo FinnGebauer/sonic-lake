@@ -30,6 +30,8 @@ import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from rich.console import Console
 
+from text_norm import core_album_norm, norm_text
+
 console = Console()
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,30 +85,14 @@ CURATED_INDIE_LABELS = [
 ]
 
 
-def norm_text(s: str | None) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
-
-
-def core_album_norm(s: str | None) -> str:
-    base = STRIP_PARENS_RE.sub(" ", s or "")
-    base = re.sub(r"\s*[-–:]\s*(deluxe|expanded|remaster|anniversary|reissue|special|bonus).*$", "", base, flags=re.I)
-    return norm_text(base)
-
-
 def get_spotify_creds() -> tuple[str, str]:
     cid = os.environ.get("SPOTIFY_CLIENT_ID")
     csec = os.environ.get("SPOTIFY_CLIENT_SECRET")
     if cid and csec:
         return cid, csec
-    # Fallback to existing local musicdb skill config if not duplicated into .env
-    mdb_py = Path.home() / ".gemini/config/skills/musicdb/scripts/musicdb.py"
-    if mdb_py.exists():
-        txt = mdb_py.read_text()
-        m1 = re.search(r'SPOTIFY_CLIENT_ID\s*=\s*os\.environ\.get\([^,]+,\s*"([^"]+)"\)', txt)
-        m2 = re.search(r'SPOTIFY_CLIENT_SECRET\s*=\s*os\.environ\.get\([^,]+,\s*"([^"]+)"\)', txt)
-        if m1 and m2:
-            return m1.group(1), m2.group(1)
-    raise RuntimeError("SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET not found in .env or musicdb.py")
+    raise RuntimeError(
+        "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET must be set in .env or environment variables."
+    )
 
 
 class SpotifyClient:
@@ -213,7 +199,7 @@ def load_seed_artists(con: duckdb.DuckDBPyConnection, limit: int = 80) -> list[d
             from main_gold.mart_concerts_crossover c
             left join artist_mbids m on c.artist_norm = m.artist_norm
             where c.artist is not null
-              and c.total_plays >= 20 or c.musicdb_favorites > 0
+              and (c.total_plays >= 20 or c.musicdb_favorites > 0)
         )
         select artist_norm, artist, artist_mbid, total_plays, musicdb_favorites, seed_score
         from ranked

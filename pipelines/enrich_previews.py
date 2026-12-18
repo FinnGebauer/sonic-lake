@@ -23,6 +23,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from rich.console import Console
 
+from text_norm import norm_text
+
 console = Console()
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,10 +35,6 @@ USER_AGENT = "SonicLake/0.2 (https://github.com/FinnGebauer/sonic-lake)"
 
 _rate_lock = threading.Lock()
 _next_allowed = 0.0
-
-
-def norm_text(s: str | None) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
 
 
 def deezer_get(client: httpx.Client, url: str, params: dict | None = None) -> dict:

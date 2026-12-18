@@ -33,15 +33,44 @@ OUT_PATH = ML_DIR / "tower_b_ppr.parquet"
 
 
 def build_scene_graph(con: duckdb.DuckDBPyConnection, max_year: int | None = None) -> tuple[nx.Graph, dict[str, str]]:
-    """Build degree-normalized scene graph across artists, members, and indie labels."""
+    """Build degree-normalized scene graph across artists, members, and indie labels.
+
+    When `max_year` is set (strict temporal holdout evaluation), filters label edges to
+    releases `<= max_year` and excludes `lb_similar_artist` / MusicBrainz edges seeded
+    solely from post-cutoff artists.
+    """
     G = nx.Graph()
     node_labels: dict[str, str] = {}
+
+    allowed_src_artists: set[str] | None = None
+    if max_year is not None:
+        pre_lb = {
+            r[0]
+            for r in con.execute(
+                "select distinct artist_norm from main_silver.int_listening_sessions where listen_year <= ?",
+                [int(max_year)],
+            ).fetchall()
+        }
+        pre_mdb = {
+            r[0]
+            for r in con.execute(
+                "select distinct artist_norm from main_silver.stg_musicdb_albums where musicdb_year <= ?",
+                [int(max_year)],
+            ).fetchall()
+        }
+        allowed_src_artists = pre_lb | pre_mdb
 
     # 1. Load MusicBrainz + ListenBrainz Labs edges from Silver
     edges = con.execute("""
         select src_node, src_label, src_kind, dst_node, dst_label, dst_kind, edge_type, edge_weight
         from main_silver.dim_scene_graph_edges
     """).fetchall()
+
+    if allowed_src_artists is not None:
+        edges = [
+            e for e in edges
+            if e[2] != "artist" or e[0] in allowed_src_artists
+        ]
 
     # Count global destination incidence across lb_similar_artist to penalize mega-hubs
     dst_freq: Counter[str] = Counter()
@@ -57,8 +86,6 @@ def build_scene_graph(con: duckdb.DuckDBPyConnection, max_year: int | None = Non
 
         w = float(weight or 1.0)
         if etype == "lb_similar_artist":
-            # Inverse log-frequency dampening: artists co-occurring with EVERY seed get dampened
-            # while specific underground scene peers keep high transition probability!
             hub_penalty = 1.0 / (1.0 + 0.35 * math.log1p(dst_freq[dst]))
             w = w * hub_penalty
 
@@ -68,15 +95,17 @@ def build_scene_graph(con: duckdb.DuckDBPyConnection, max_year: int | None = Non
         else:
             G.add_edge(u, v, weight=w, types={etype})
 
-    # 2. Add shared indie label edges from MusicDB + External Catalog (inverse label-size weighted!)
-    label_rows = con.execute("""
+    # 2. Add shared indie label edges from MusicDB + External Catalog (filtered by max_year when set)
+    mdb_yr = f"and musicdb_year <= {int(max_year)}" if max_year is not None else ""
+    cat_yr = f"and release_year <= {int(max_year)}" if max_year is not None else ""
+    label_rows = con.execute(f"""
         select artist_norm, artist, lower(trim(label)) as lbl_norm, label
         from main_silver.stg_musicdb_albums
-        where label is not null and trim(label) != ''
+        where label is not null and trim(label) != '' {mdb_yr}
         union all
         select artist_norm, artist, lower(trim(label)) as lbl_norm, label
         from main_gold.mart_unheard_candidates
-        where label is not null and trim(label) != ''
+        where label is not null and trim(label) != '' {cat_yr}
     """).fetchall()
 
     lbl_artists: defaultdict[str, set[str]] = defaultdict(set)

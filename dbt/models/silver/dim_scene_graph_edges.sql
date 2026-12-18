@@ -5,10 +5,10 @@
 
 with mb_rels as (
     select
-        src_norm as src_node,
+        {{ norm_text('src_name') }} as src_node,
         src_name as src_label,
         'artist' as src_kind,
-        target_norm as dst_node,
+        {{ norm_text('target_name') }} as dst_node,
         target_name as dst_label,
         target_kind as dst_kind,
         rel_type as edge_type,
@@ -23,7 +23,8 @@ with mb_rels as (
         end as edge_weight,
         'musicbrainz' as source
     from read_parquet('../data/bronze/raw_mb_relations.parquet')
-    where src_norm != '' and target_norm != '' and src_norm != target_norm
+    where {{ norm_text('src_name') }} != '' and {{ norm_text('target_name') }} != ''
+      and {{ norm_text('src_name') }} != {{ norm_text('target_name') }}
 ),
 
 lb_sim as (
@@ -31,15 +32,15 @@ lb_sim as (
         {{ norm_text('seed_artist') }} as src_node,
         seed_artist as src_label,
         'artist' as src_kind,
-        similar_norm as dst_node,
+        {{ norm_text('similar_artist') }} as dst_node,
         similar_artist as dst_label,
         'artist' as dst_kind,
         'lb_similar_artist' as edge_type,
         least(4.0, round(ln(1 + greatest(score, 1)) * 0.65, 3)) as edge_weight,
         'listenbrainz_labs' as source
     from read_parquet('../data/bronze/raw_lb_similar_artists.parquet')
-    where similar_norm != '' and {{ norm_text('seed_artist') }} != ''
-      and {{ norm_text('seed_artist') }} != similar_norm
+    where {{ norm_text('similar_artist') }} != '' and {{ norm_text('seed_artist') }} != ''
+      and {{ norm_text('seed_artist') }} != {{ norm_text('similar_artist') }}
 ),
 
 unioned as (

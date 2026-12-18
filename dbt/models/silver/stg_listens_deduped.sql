@@ -42,8 +42,7 @@ aliased as (
         -- Prefer rows that carry richer metadata (release_group_mbid + spotify_album_id + release_name)
         (case when r.release_group_mbid is not null then 4 else 0 end
          + case when r.spotify_album_id is not null then 2 else 0 end
-         + case when r.release_name is not null then 1 else 0 end) as meta_richness,
-        cast(floor(r.listened_at / 90.0) as bigint) as ts_bucket_90s
+         + case when r.release_name is not null then 1 else 0 end) as meta_richness
     from raw r
     left join {{ ref('excluded_non_music') }} ex
         on r.artist_norm = ex.artist_norm
@@ -53,18 +52,38 @@ aliased as (
     where ex.artist_norm is null
 ),
 
-deduped as (
+-- Collapse exact-timestamp duplicates first, keeping the richest metadata row
+exact_dedup as (
     select
         *,
         row_number() over (
-            partition by resolved_artist_norm, track_norm, ts_bucket_90s
-            order by meta_richness desc, listened_at asc, recording_msid asc
-        ) as rn
+            partition by resolved_artist_norm, track_norm, listened_at
+            order by meta_richness desc, recording_msid asc
+        ) as exact_rn
     from aliased
+),
+
+-- Sliding 90-second deduplication window (eliminates bucket-boundary dual scrobbles)
+with_prev as (
+    select
+        *,
+        lag(listened_at) over (
+            partition by resolved_artist_norm, track_norm
+            order by listened_at asc, meta_richness desc
+        ) as prev_listened_at
+    from exact_dedup
+    where exact_rn = 1
+),
+
+deduped as (
+    select *
+    from with_prev
+    where prev_listened_at is null
+       or (listened_at - prev_listened_at) > 90
 )
 
 select
-    md5(resolved_artist_norm || '|' || track_norm || '|' || cast(ts_bucket_90s as varchar)) as listen_id,
+    md5(resolved_artist_norm || '|' || track_norm || '|' || cast(listened_at as varchar)) as listen_id,
     listened_at,
     to_timestamp(listened_at) as listened_ts,
     resolved_artist as artist,
@@ -88,4 +107,3 @@ select
     submission_client,
     music_service
 from deduped
-where rn = 1

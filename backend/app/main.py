@@ -23,17 +23,19 @@ from pydantic import BaseModel
 ROOT = Path(__file__).resolve().parent.parent.parent
 load_dotenv(ROOT / ".env")
 sys.path.insert(0, str(ROOT / "ml"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ranker  # noqa: E402
+import state_store  # noqa: E402
 
 DB_PATH = ROOT / "data" / "sonic_lake.duckdb"
-USER_AGENT = "SonicLake/0.4 (https://github.com/FinnGebauer/sonic-lake)"
+USER_AGENT = "SonicLake/0.6 (https://github.com/FinnGebauer/sonic-lake)"
 
-app = FastAPI(title="Sonic Lake API", version="0.4.0")
+app = FastAPI(title="Sonic Lake API", version="0.6.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -45,32 +47,9 @@ _CLAP_DEVICE = None
 _PREVIEW_CACHE: dict[int, tuple[float, list[dict]]] = {}  # deezer_album_id -> (expires_at, tracks)
 
 
-def get_con(read_only: bool = False) -> duckdb.DuckDBPyConnection:
-    return duckdb.connect(str(DB_PATH), read_only=read_only)
-
-
-def ensure_app_state_tables() -> None:
-    con = get_con(read_only=False)
-    con.execute("create schema if not exists app_state")
-    con.execute("""
-        create table if not exists app_state.user_triage (
-            canonical_album_key varchar primary key,
-            status varchar not null,
-            artist varchar,
-            album varchar,
-            updated_at timestamp default current_timestamp
-        )
-    """)
-    con.execute("""
-        create table if not exists app_state.playlist_runs (
-            run_id varchar primary key,
-            playlist_name varchar,
-            spotify_url varchar,
-            album_count integer,
-            created_at timestamp default current_timestamp
-        )
-    """)
-    con.close()
+def get_con() -> duckdb.DuckDBPyConnection:
+    """Open the analytics warehouse strictly read-only to prevent DuckDB rw/ro lock races."""
+    return duckdb.connect(str(DB_PATH), read_only=True)
 
 
 def get_towers() -> dict:
@@ -80,17 +59,13 @@ def get_towers() -> dict:
     return _TOWERS
 
 
-def get_triage_map(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
-    try:
-        rows = con.execute("select canonical_album_key, status from app_state.user_triage").fetchall()
-        return {r[0]: r[1] for r in rows}
-    except Exception:
-        return {}
+def get_triage_map() -> dict[str, str]:
+    return state_store.get_triage_map()
 
 
 @app.on_event("startup")
 def _startup() -> None:
-    ensure_app_state_tables()
+    state_store.init_state_store(duckdb_path=DB_PATH)
     get_towers()
 
 
@@ -119,7 +94,7 @@ class PushCrateReq(BaseModel):
 
 @app.get("/api/health")
 def api_health() -> dict:
-    con = get_con(read_only=True)
+    con = get_con()
     towers = get_towers()
     stats = con.execute("""
         select
@@ -130,7 +105,7 @@ def api_health() -> dict:
             (select count(*) from main_silver.int_artists_seen_live),
             (select count(*) from main_silver.dim_scene_graph_edges)
     """).fetchone()
-    triage = get_triage_map(con)
+    triage = get_triage_map()
     con.close()
     return {
         "status": "ok",
@@ -156,9 +131,9 @@ def api_recommendations(
     seed: str | None = Query(None),
     top: int = Query(24, ge=1, le=60),
 ) -> dict:
-    con = get_con(read_only=True)
+    con = get_con()
     towers = get_towers()
-    triage = get_triage_map(con)
+    triage = get_triage_map()
 
     # Request extra candidates so filtering out heard/dismissed still returns `top` items
     recs = ranker.recommend_unheard(
@@ -196,7 +171,7 @@ def api_recommendations(
 @app.get("/api/preview")
 def api_preview(key: str = Query(...)) -> dict:
     """Re-sign fresh 30s Deezer MP3 preview URLs on demand using permanent deezer_album_id."""
-    con = get_con(read_only=True)
+    con = get_con()
     row = con.execute("""
         select deezer_album_id, cover_big, cover_medium
         from main_silver.stg_album_previews
@@ -254,8 +229,8 @@ def api_vibe(req: VibeReq) -> dict:
         qvec = out.detach().cpu().numpy().astype(np.float32)[0]
     qvec /= max(float(np.linalg.norm(qvec)), 1e-8)
 
-    con = get_con(read_only=True)
-    triage = get_triage_map(con)
+    con = get_con()
+    triage = get_triage_map()
     meta = {
         r[0]: r
         for r in con.execute("""
@@ -312,9 +287,9 @@ def api_vibe(req: VibeReq) -> dict:
 @app.get("/api/universe")
 def api_universe() -> dict:
     """Return combined 2D CLAP UMAP + Thayer Plane dataset for interactive Sonic Universe map."""
-    con = get_con(read_only=True)
+    con = get_con()
     towers = get_towers()
-    triage = get_triage_map(con)
+    triage = get_triage_map()
 
     rows = con.execute("""
         select
@@ -383,7 +358,7 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
       - scene:   Connected albums via MusicBrainz / indie labels / ListenBrainz scene graph
       - session: Connected albums via 12-year Session Item2Vec listening flow
     """
-    con = get_con(read_only=True)
+    con = get_con()
     towers = get_towers()
     anorm = key.split("::", 1)[0] if "::" in key else ""
 
@@ -490,7 +465,7 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
 @app.get("/api/scene-graph")
 def api_scene_graph(artist: str = Query("the saddest landscape")) -> dict:
     """Return MusicBrainz scene lineage + ListenBrainz edges + Session Item2Vec neighbors for an artist."""
-    con = get_con(read_only=True)
+    con = get_con()
     towers = get_towers()
     anorm = ranker.norm_text(artist)
 
@@ -536,7 +511,7 @@ def api_scene_graph(artist: str = Query("the saddest landscape")) -> dict:
 @app.get("/api/listening-lab")
 def api_listening_lab() -> dict:
     """12-Year Listening Lab analytics: Taste Drift, Archetypes, Forgotten Obsessions, Live Wishlist."""
-    con = get_con(read_only=True)
+    con = get_con()
     drift = [
         {
             "year": r[0], "plays": r[1], "sessions": r[2], "artists": r[3],
@@ -583,65 +558,76 @@ def api_listening_lab() -> dict:
 
 @app.post("/api/triage")
 def api_triage(req: TriageReq) -> dict:
-    """Closed-loop write-back to DuckDB app_state.user_triage."""
-    con = get_con(read_only=False)
-    if req.status == "clear":
-        con.execute("delete from app_state.user_triage where canonical_album_key = ?", [req.canonical_album_key])
-    else:
-        con.execute("""
-            insert into app_state.user_triage (canonical_album_key, status, artist, album, updated_at)
-            values (?, ?, ?, ?, current_timestamp)
-            on conflict (canonical_album_key) do update set
-                status = excluded.status,
-                artist = coalesce(excluded.artist, app_state.user_triage.artist),
-                album = coalesce(excluded.album, app_state.user_triage.album),
-                updated_at = excluded.updated_at
-        """, [req.canonical_album_key, req.status, req.artist, req.album])
-    con.close()
+    """Closed-loop write-back to isolated durable SQLite store (`data/user_state.sqlite` + JSON backup)."""
+    state_store.set_triage(req.canonical_album_key, req.status, req.artist, req.album)
     return {"ok": True, "canonical_album_key": req.canonical_album_key, "status": req.status}
 
 
 @app.get("/api/queue")
 def api_queue() -> dict:
-    con = get_con(read_only=True)
-    rows = con.execute("""
-        select
-            t.canonical_album_key,
-            t.status,
-            coalesce(t.artist, u.artist, e.artist) as artist,
-            coalesce(t.album, u.album, e.album) as album,
-            u.spotify_album_id,
-            u.release_year,
-            u.best_cover_url,
-            t.updated_at
-        from app_state.user_triage t
-        left join main_gold.mart_unheard_candidates u on t.canonical_album_key = u.canonical_album_key
-        left join main_gold.mart_album_engagement e on t.canonical_album_key = e.canonical_album_key
-        where t.status in ('queued', 'staged_musicdb')
-        order by t.updated_at desc
-    """).fetchall()
-    con.close()
-    return {
-        "queued": [
-            {"key": r[0], "artist": r[2], "album": r[3], "spotify_id": r[4], "year": r[5], "cover_url": r[6]}
-            for r in rows if r[1] == "queued"
-        ],
-        "staged_musicdb": [
-            {"key": r[0], "artist": r[2], "album": r[3], "spotify_id": r[4], "year": r[5], "cover_url": r[6]}
-            for r in rows if r[1] == "staged_musicdb"
-        ],
+    triage_rows = state_store.get_triage_rows(statuses=("queued", "staged_musicdb"))
+    if not triage_rows:
+        return {"queued": [], "staged_musicdb": []}
+
+    keys = [r["canonical_album_key"] for r in triage_rows]
+    ph = ",".join("?" for _ in keys)
+    con = get_con()
+    meta_map = {
+        r[0]: r
+        for r in con.execute(
+            f"""
+            select
+                coalesce(u.canonical_album_key, e.canonical_album_key) as k,
+                coalesce(u.artist, e.artist) as artist,
+                coalesce(u.album, e.album) as album,
+                u.spotify_album_id,
+                coalesce(u.release_year, e.musicdb_year) as yr,
+                u.best_cover_url
+            from main_gold.mart_unheard_candidates u
+            full outer join main_gold.mart_album_engagement e
+                on u.canonical_album_key = e.canonical_album_key
+            where coalesce(u.canonical_album_key, e.canonical_album_key) in ({ph})
+            """,
+            keys,
+        ).fetchall()
     }
+    con.close()
+
+    queued, staged = [], []
+    for t in triage_rows:
+        k = t["canonical_album_key"]
+        m = meta_map.get(k)
+        item = {
+            "key": k,
+            "artist": t["artist"] or (m[1] if m else ""),
+            "album": t["album"] or (m[2] if m else ""),
+            "spotify_id": m[3] if m else None,
+            "year": m[4] if m else None,
+            "cover_url": m[5] if m else None,
+        }
+        if t["status"] == "queued":
+            queued.append(item)
+        elif t["status"] == "staged_musicdb":
+            staged.append(item)
+    return {"queued": queued, "staged_musicdb": staged}
 
 
 @app.post("/api/spotify/push-crate")
 def api_push_crate(req: PushCrateReq) -> dict:
-    """Push currently queued albums directly to a private Spotify playlist using saved OAuth token."""
+    """Push currently queued albums to a private Spotify playlist (requires configured Spotify OAuth helper)."""
     q = api_queue()["queued"]
     if not q:
         raise HTTPException(status_code=400, detail="No albums queued for Spotify playlist")
 
-    sys.path.insert(0, str(Path.home() / ".gemini/config/skills/musicdb/scripts"))
-    import musicdb  # reuse Finn's working SpotifyClient + OAuth token
+    helper_dir = Path(os.environ.get("MUSICDB_SCRIPTS_DIR", str(Path.home() / ".gemini/config/skills/musicdb/scripts")))
+    if not (helper_dir / "musicdb.py").exists():
+        raise HTTPException(
+            status_code=501,
+            detail="Spotify playlist export requires an OAuth helper (set MUSICDB_SCRIPTS_DIR or run with local MusicDB helper).",
+        )
+    if str(helper_dir) not in sys.path:
+        sys.path.insert(0, str(helper_dir))
+    import musicdb
 
     sp = musicdb.SpotifyClient()
     uris: list[str] = []
@@ -673,12 +659,7 @@ def api_push_crate(req: PushCrateReq) -> dict:
         sp.post(f"playlists/{pl['id']}/tracks", {"uris": uris[i : i + 100]}, use_user=True)
     sp_url = pl.get("external_urls", {}).get("spotify", f"https://open.spotify.com/playlist/{pl['id']}")
 
-    con = get_con(read_only=False)
-    con.execute(
-        "insert into app_state.playlist_runs (run_id, playlist_name, spotify_url, album_count) values (?, ?, ?, ?)",
-        [pl["id"], req.playlist_name, sp_url, len(q)],
-    )
-    con.close()
+    state_store.log_playlist_run(pl["id"], req.playlist_name, sp_url, len(q))
     return {"dry_run": False, "tracks": chosen, "spotify_url": sp_url, "album_count": len(q)}
 
 

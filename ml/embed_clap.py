@@ -2,7 +2,7 @@
 """Tower A: Local M1 MPS LAION-CLAP 512-D 3-Track Mean-Pooled Neural Audio Embeddings.
 
 Encodes up to 3 representative 30s Deezer MP3 previews per album using
-`laion/larger_clap_music` on Apple Silicon MPS (with clean CPU fallback),
+`laion/clap-htsat-unfused` on Apple Silicon MPS (with clean CPU fallback),
 computes:
   - 512-D L2-normalized mean-pooled album embedding (`clap_vec`)
   - Intra-album neural sonic spread (`sonic_spread`, 1 - avg pairwise track cosine)

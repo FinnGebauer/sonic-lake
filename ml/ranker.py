@@ -8,9 +8,8 @@ Combines all 4 orthogonal signal towers over Finn's Sonic Lake:
   - Tower D: MusicBrainz/Spotify Crowd Tag TF-IDF + 11D Audio Cosine
 
 Supports:
-  - `recommend`: Reciprocal Rank Fusion + MMR diversity over guaranteed-unheard albums
-  - `similar`:   Cosine Similarity 3.0 from any seed album (512-D CLAP + Scene Graph + Tags)
-  - `vibe`:      Zero-Shot Text-to-Audio cosine search using `laion/larger_clap_music`
+  - `recommend`: 4-Tower Reciprocal Rank Fusion + Rocchio Dismiss Feedback + MMR diversity
+  - `vibe`:      Zero-Shot Text-to-Audio cosine search using `laion/clap-htsat-unfused`
 """
 
 from __future__ import annotations
@@ -18,8 +17,8 @@ from __future__ import annotations
 import argparse
 import math
 import os
-import re
-from collections import Counter, defaultdict
+import sys
+from collections import Counter
 from pathlib import Path
 
 import duckdb
@@ -31,16 +30,26 @@ from rich.table import Table
 console = Console()
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "pipelines") not in sys.path:
+    sys.path.insert(0, str(ROOT / "pipelines"))
+if str(ROOT / "backend" / "app") not in sys.path:
+    sys.path.insert(0, str(ROOT / "backend" / "app"))
+
+from text_norm import norm_text  # noqa: E402
+import state_store  # noqa: E402
+
 DB_PATH = ROOT / "data" / "sonic_lake.duckdb"
 ML_DIR = ROOT / "data" / "ml"
 CLAP_PATH = ML_DIR / "tower_a_clap.parquet"
 PPR_PATH = ML_DIR / "tower_b_ppr.parquet"
 I2V_PATH = ML_DIR / "tower_c_item2vec.parquet"
 MODEL_ID = "laion/clap-htsat-unfused"
-
-
-def norm_text(s: str | None) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+DEFAULT_TOWER_WEIGHTS: list[tuple[str, float]] = [
+    ("clap_score", 0.30),
+    ("ppr_score", 0.40),
+    ("tag_score", 0.15),
+    ("i2v_score", 0.15),
+]
 
 
 def load_towers() -> dict:
@@ -157,20 +166,24 @@ def mmr_select(
     return selected
 
 
-def load_dismissed_signals(con: duckdb.DuckDBPyConnection, towers: dict) -> tuple[np.ndarray | None, Counter]:
-    """Load dismissed albums from app_state.user_triage for live Rocchio negative feedback."""
+def load_dismissed_signals(con: duckdb.DuckDBPyConnection | None, towers: dict) -> tuple[np.ndarray | None, Counter]:
+    """Load dismissed albums from isolated SQLite state store (with legacy DuckDB fallback)."""
     dismissed_vecs: list[np.ndarray] = []
     dismissed_prov: Counter[str] = Counter()
-    try:
-        rows = con.execute("""
-            select canonical_album_key
-            from app_state.user_triage
-            where status = 'dismissed'
-        """).fetchall()
-    except Exception:
-        return None, dismissed_prov
 
-    for (key,) in rows:
+    keys = state_store.get_dismissed_keys()
+    if not keys and con is not None:
+        try:
+            keys = [
+                r[0]
+                for r in con.execute(
+                    "select canonical_album_key from app_state.user_triage where status = 'dismissed'"
+                ).fetchall()
+            ]
+        except Exception:
+            keys = []
+
+    for key in keys:
         if key in towers["clap"]:
             dismissed_vecs.append(towers["clap"][key]["vec"])
         anorm = key.split("::", 1)[0] if "::" in key else ""
@@ -183,6 +196,113 @@ def load_dismissed_signals(con: duckdb.DuckDBPyConnection, towers: dict) -> tupl
     neg_centroid = np.mean(np.array(dismissed_vecs, dtype=np.float32), axis=0)
     neg_centroid /= max(float(np.linalg.norm(neg_centroid)), 1e-8)
     return neg_centroid, dismissed_prov
+
+
+def score_candidates(
+    candidates: list[dict],
+    towers: dict,
+    favs: dict,
+    neg_clap_vec: np.ndarray | None = None,
+    dismissed_prov: Counter | None = None,
+    seed_clap_vec: np.ndarray | None = None,
+    seed_label: str | None = None,
+    tower_weights: list[tuple[str, float]] | None = None,
+    rrf_k: float = 30.0,
+) -> list[dict]:
+    """Score candidate albums across all 4 towers + optional Rocchio feedback + RRF fusion.
+
+    Shared by both production `/api/recommendations` (`recommend_unheard`) and `ml/eval.py`
+    so the offline benchmark evaluates the exact shipped scoring function.
+    """
+    if not candidates:
+        return []
+
+    dismissed_prov = dismissed_prov or Counter()
+    tower_specs = tower_weights or DEFAULT_TOWER_WEIGHTS
+
+    fav_clap_mat = np.array([x[2] for x in favs["clap"]], dtype=np.float32) if favs.get("clap") else None
+    fav_clap_names = [x[1] for x in favs.get("clap", [])]
+    fav_i2v_mat = np.array([x[1] for x in favs["i2v"]], dtype=np.float32) if favs.get("i2v") else None
+    tag_profile = favs.get("tag_profile") or Counter()
+
+    items: list[dict] = []
+    for c in candidates:
+        key = c["canonical_album_key"]
+        anorm = c["artist_norm"]
+        genres = c.get("genres") or ""
+
+        # Tower A: CLAP 512-D cosine similarity (seed or multimodal top-5 favorites k-NN)
+        clap_score = None
+        closest_fav = None
+        if key in towers["clap"]:
+            cv = towers["clap"][key]["vec"]
+            if seed_clap_vec is not None:
+                clap_score = float(np.dot(cv, seed_clap_vec))
+                closest_fav = seed_label
+            elif fav_clap_mat is not None and len(fav_clap_mat) > 0:
+                sims = fav_clap_mat @ cv
+                top_idx = np.argsort(-sims)[:5]
+                clap_score = float(sims[top_idx].mean())
+                closest_fav = fav_clap_names[int(top_idx[0])]
+            if clap_score is not None and neg_clap_vec is not None:
+                neg_sim = max(0.0, float(np.dot(cv, neg_clap_vec)))
+                clap_score = clap_score - 0.35 * neg_sim
+
+        # Tower B: Degree-Normalized Scene Graph PPR
+        ppr_info = towers["ppr"].get(anorm)
+        ppr_score = ppr_info["score"] if ppr_info else 0.0
+        ppr_prov = ppr_info["provenance"] if ppr_info else ""
+        if ppr_prov and dismissed_prov.get(ppr_prov, 0) > 0:
+            ppr_score = ppr_score / (1.0 + 0.85 * dismissed_prov[ppr_prov])
+
+        # Tower C: Session Item2Vec (artist-level if present in listening sessions)
+        i2v_score = None
+        if anorm in towers["i2v"] and fav_i2v_mat is not None and len(fav_i2v_mat) > 0:
+            sims = fav_i2v_mat @ towers["i2v"][anorm]
+            i2v_score = float(np.sort(sims)[-5:].mean())
+
+        # Tower D: Tag overlap score
+        tag_score = 0.0
+        if genres:
+            gs = [g.strip().lower() for g in genres.split(",") if g.strip()]
+            if gs:
+                tag_score = sum(math.log1p(tag_profile.get(g, 0)) for g in gs) / math.sqrt(len(gs))
+
+        item = dict(c)
+        item.update({
+            "clap_score": clap_score,
+            "closest_fav": closest_fav,
+            "ppr_score": ppr_score,
+            "ppr_provenance": ppr_prov,
+            "i2v_score": i2v_score,
+            "tag_score": tag_score,
+        })
+        items.append(item)
+
+    # Reciprocal Rank Fusion (RRF) across all configured towers
+    rrf_scores = np.zeros(len(items), dtype=np.float64)
+    for field, weight in tower_specs:
+        valid_idxs = [i for i, it in enumerate(items) if it[field] is not None and it[field] > 0]
+        if not valid_idxs:
+            continue
+        valid_idxs.sort(key=lambda i: items[i][field], reverse=True)
+        for rank, i in enumerate(valid_idxs, 1):
+            rrf_scores[i] += weight / (rrf_k + rank)
+
+    max_rrf = float(rrf_scores.max()) if len(rrf_scores) else 1.0
+    for i, it in enumerate(items):
+        it["hybrid_score"] = round(float(rrf_scores[i] / max(max_rrf, 1e-9)), 4)
+        reasons = []
+        if it["clap_score"] is not None and it["closest_fav"]:
+            reasons.append(f"CLAP {it['clap_score']*100:.0f}% ≈ {it['closest_fav']}")
+        if it["ppr_provenance"]:
+            reasons.append(it["ppr_provenance"])
+        elif it.get("label"):
+            reasons.append(f"label: {it['label']}")
+        it["why"] = " · ".join(reasons[:2])
+
+    items.sort(key=lambda x: x["hybrid_score"], reverse=True)
+    return items
 
 
 def recommend_unheard(
@@ -199,7 +319,6 @@ def recommend_unheard(
     favs = load_favorite_profiles(con, towers)
     neg_clap_vec, dismissed_prov = load_dismissed_signals(con, towers)
 
-    # Optional seed album override
     seed_clap_vec = None
     seed_label = None
     if seed_query:
@@ -240,106 +359,35 @@ def recommend_unheard(
     if not cands:
         return []
 
-    fav_clap_mat = np.array([x[2] for x in favs["clap"]], dtype=np.float32) if favs["clap"] else None
-    fav_clap_names = [x[1] for x in favs["clap"]]
-    fav_i2v_mat = np.array([x[1] for x in favs["i2v"]], dtype=np.float32) if favs["i2v"] else None
-    tag_profile = favs["tag_profile"]
-
-    items: list[dict] = []
-    for row in cands:
-        key, anorm, artist, album, yr, eb, pop, lbl, genres, dsrc, sp_url, has_prev, cover = row
-
-        # Tower A: CLAP 512-D cosine similarity (seed or multimodal top-5 favorites k-NN)
-        clap_score = None
-        closest_fav = None
-        if key in towers["clap"]:
-            cv = towers["clap"][key]["vec"]
-            if seed_clap_vec is not None:
-                clap_score = float(np.dot(cv, seed_clap_vec))
-                closest_fav = seed_label
-            elif fav_clap_mat is not None and len(fav_clap_mat) > 0:
-                sims = fav_clap_mat @ cv
-                top_idx = np.argsort(-sims)[:5]
-                clap_score = float(sims[top_idx].mean())
-                closest_fav = fav_clap_names[int(top_idx[0])]
-            if clap_score is not None and neg_clap_vec is not None:
-                # Rocchio negative feedback: push away from acoustic region of dismissed albums
-                neg_sim = max(0.0, float(np.dot(cv, neg_clap_vec)))
-                clap_score = clap_score - 0.35 * neg_sim
-
-        # Tower B: Degree-Normalized Scene Graph PPR (dampened if user dismissed siblings from same bridge)
-        ppr_info = towers["ppr"].get(anorm)
-        ppr_score = ppr_info["score"] if ppr_info else 0.0
-        ppr_prov = ppr_info["provenance"] if ppr_info else ""
-        if ppr_prov and dismissed_prov.get(ppr_prov, 0) > 0:
-            ppr_score = ppr_score / (1.0 + 0.85 * dismissed_prov[ppr_prov])
-
-        # Tower C: Session Item2Vec (artist-level if present in sessions)
-        i2v_score = None
-        if anorm in towers["i2v"] and fav_i2v_mat is not None and len(fav_i2v_mat) > 0:
-            sims = fav_i2v_mat @ towers["i2v"][anorm]
-            i2v_score = float(np.sort(sims)[-5:].mean())
-
-        # Tower D: Tag overlap score (weighted by Finn's favorite genre/tag profile)
-        tag_score = 0.0
-        if genres:
-            gs = [g.strip().lower() for g in genres.split(",") if g.strip()]
-            if gs:
-                tag_score = sum(math.log1p(tag_profile.get(g, 0)) for g in gs) / math.sqrt(len(gs))
-
-        items.append({
-            "canonical_album_key": key,
-            "artist_norm": anorm,
-            "artist": artist,
-            "album": album,
-            "release_year": yr,
-            "era_bucket": eb,
-            "popularity": pop,
-            "label": lbl,
-            "genres": genres or "",
-            "discovery_sources": dsrc,
-            "spotify_url": sp_url,
-            "has_previews": bool(has_prev),
-            "cover_url": cover,
-            "clap_score": clap_score,
-            "closest_fav": closest_fav,
-            "ppr_score": ppr_score,
-            "ppr_provenance": ppr_prov,
-            "i2v_score": i2v_score,
-            "tag_score": tag_score,
-        })
-
-    # Compute Reciprocal Rank Fusion (RRF, k=30) calibrated by temporal holdout benchmark
-    rrf_k = 30.0
-    tower_specs = [
-        ("clap_score", 0.30),
-        ("ppr_score", 0.40),
-        ("tag_score", 0.15),
-        ("i2v_score", 0.15),
+    cand_dicts = [
+        {
+            "canonical_album_key": row[0],
+            "artist_norm": row[1],
+            "artist": row[2],
+            "album": row[3],
+            "release_year": row[4],
+            "era_bucket": row[5],
+            "popularity": row[6],
+            "label": row[7],
+            "genres": row[8] or "",
+            "discovery_sources": row[9],
+            "spotify_url": row[10],
+            "has_previews": bool(row[11]),
+            "cover_url": row[12],
+        }
+        for row in cands
     ]
-    rrf_scores = np.zeros(len(items), dtype=np.float64)
-    for field, weight in tower_specs:
-        valid_idxs = [i for i, it in enumerate(items) if it[field] is not None and it[field] > 0]
-        if not valid_idxs:
-            continue
-        valid_idxs.sort(key=lambda i: items[i][field], reverse=True)
-        for rank, i in enumerate(valid_idxs, 1):
-            rrf_scores[i] += weight / (rrf_k + rank)
 
-    max_rrf = float(rrf_scores.max()) if len(rrf_scores) else 1.0
-    for i, it in enumerate(items):
-        it["hybrid_score"] = round(float(rrf_scores[i] / max(max_rrf, 1e-9)), 4)
-        reasons = []
-        if it["clap_score"] is not None and it["closest_fav"]:
-            reasons.append(f"CLAP {it['clap_score']*100:.0f}% ≈ {it['closest_fav']}")
-        if it["ppr_provenance"]:
-            reasons.append(it["ppr_provenance"])
-        elif it["label"]:
-            reasons.append(f"label: {it['label']}")
-        it["why"] = " · ".join(reasons[:2])
-
-    items.sort(key=lambda x: x["hybrid_score"], reverse=True)
-    return mmr_select(items, towers["clap"], top_k=top_k, max_per_artist=max_per_artist)
+    scored = score_candidates(
+        cand_dicts,
+        towers=towers,
+        favs=favs,
+        neg_clap_vec=neg_clap_vec,
+        dismissed_prov=dismissed_prov,
+        seed_clap_vec=seed_clap_vec,
+        seed_label=seed_label,
+    )
+    return mmr_select(scored, towers["clap"], top_k=top_k, max_per_artist=max_per_artist)
 
 
 def vibe_search(con: duckdb.DuckDBPyConnection, towers: dict, prompt: str, unheard_only: bool = False, top_k: int = 12) -> list[dict]:

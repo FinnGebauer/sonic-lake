@@ -1,14 +1,14 @@
--- Gold Mart: Guaranteed-unheard external album universe (3k–5k studio albums, 1985–2026)
--- joined against ALL 190k ListenBrainz listens + 990 MusicDB albums + Deezer 30s previews.
+-- Gold Mart: Guaranteed-unheard external album universe (3k–5k studio albums)
+-- Re-normalizes raw catalog text through the shared dbt normalization macros and
+-- excludes heard albums by BOTH canonical_album_key and spotify_album_id.
 
 with catalog as (
     select
-        canonical_album_key,
         spotify_album_id,
         artist,
         album,
-        artist_norm,
-        album_norm,
+        {{ norm_text('artist') }} as artist_norm,
+        {{ core_album_norm('album') }} as album_norm,
         release_date,
         release_year,
         popularity,
@@ -22,12 +22,19 @@ with catalog as (
     from read_parquet('../data/bronze/raw_catalog_albums.parquet')
 ),
 
+keyed_cat as (
+    select
+        artist_norm || '::' || album_norm as canonical_album_key,
+        *
+    from catalog
+    where artist_norm != '' and album_norm != ''
+),
+
 dedup_cat as (
     select
         *,
         row_number() over (partition by canonical_album_key order by graph_score desc, popularity desc) as rn
-    from catalog
-    where canonical_album_key is not null and artist_norm != '' and album_norm != ''
+    from keyed_cat
 ),
 
 heard_albums as (
@@ -37,6 +44,17 @@ heard_albums as (
         in_musicdb,
         is_favorite
     from {{ ref('mart_album_engagement') }}
+),
+
+heard_spotify_ids as (
+    select
+        d.spotify_album_id,
+        max(e.total_plays) as sp_total_plays,
+        bool_or(e.in_musicdb) as sp_in_musicdb
+    from {{ ref('dim_canonical_albums') }} d
+    join {{ ref('mart_album_engagement') }} e on d.canonical_album_key = e.canonical_album_key
+    where d.spotify_album_id is not null and trim(d.spotify_album_id) != ''
+    group by d.spotify_album_id
 ),
 
 heard_artists as (
@@ -71,10 +89,13 @@ select
     c.spotify_url,
     round(c.graph_score, 2) as graph_score,
     c.discovery_sources,
-    coalesce(ha.total_plays, 0) as user_album_plays,
-    coalesce(ha.in_musicdb, false) as in_musicdb,
+    greatest(coalesce(ha.total_plays, 0), coalesce(hs.sp_total_plays, 0)) as user_album_plays,
+    (coalesce(ha.in_musicdb, false) or coalesce(hs.sp_in_musicdb, false)) as in_musicdb,
     coalesce(art.artist_12y_plays, 0) as user_artist_12y_plays,
-    (coalesce(ha.total_plays, 0) = 0 and not coalesce(ha.in_musicdb, false)) as is_unheard_album,
+    (
+        greatest(coalesce(ha.total_plays, 0), coalesce(hs.sp_total_plays, 0)) = 0
+        and not (coalesce(ha.in_musicdb, false) or coalesce(hs.sp_in_musicdb, false))
+    ) as is_unheard_album,
     (coalesce(art.artist_12y_plays, 0) = 0) as is_brand_new_artist,
     coalesce(p.has_previews, false) as has_previews,
     coalesce(p.preview_count, 0) as preview_count,
@@ -87,6 +108,7 @@ select
     p.track_3_preview
 from dedup_cat c
 left join heard_albums ha on c.canonical_album_key = ha.canonical_album_key
+left join heard_spotify_ids hs on c.spotify_album_id = hs.spotify_album_id
 left join heard_artists art on c.artist_norm = art.artist_norm
 left join {{ ref('stg_album_previews') }} p on c.canonical_album_key = p.canonical_album_key
 where c.rn = 1

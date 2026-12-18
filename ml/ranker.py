@@ -50,6 +50,13 @@ DEFAULT_TOWER_WEIGHTS: list[tuple[str, float]] = [
     ("tag_score", 0.15),
     ("i2v_score", 0.15),
 ]
+# Brand-new artist mode: Session Item2Vec is naturally silent (0 plays), so shift weight
+# toward album-level CLAP 512-D audio + genre/tag profile while keeping Scene Graph PPR balanced.
+COLD_START_TOWER_WEIGHTS: list[tuple[str, float]] = [
+    ("clap_score", 0.45),
+    ("tag_score", 0.30),
+    ("ppr_score", 0.25),
+]
 
 
 def load_towers() -> dict:
@@ -386,6 +393,7 @@ def recommend_unheard(
         dismissed_prov=dismissed_prov,
         seed_clap_vec=seed_clap_vec,
         seed_label=seed_label,
+        tower_weights=COLD_START_TOWER_WEIGHTS if brand_new_artists else DEFAULT_TOWER_WEIGHTS,
     )
     return mmr_select(scored, towers["clap"], top_k=top_k, max_per_artist=max_per_artist)
 

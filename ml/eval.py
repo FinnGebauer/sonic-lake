@@ -237,7 +237,12 @@ def main() -> None:
     )
 
     if len(cold_gt) >= 3:
-        scored_cold = ranker.score_candidates(cold_pool, towers=towers_24, favs=favs_24)
+        scored_cold = ranker.score_candidates(
+            cold_pool,
+            towers=towers_24,
+            favs=favs_24,
+            tower_weights=ranker.COLD_START_TOWER_WEIGHTS,
+        )
         print_slice_table(
             f"Slice 2: Brand-New Artists Only / Cold-Start (n={len(cold_pool)}, pos={len(cold_gt)})",
             scored_cold,

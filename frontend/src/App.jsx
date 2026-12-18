@@ -52,6 +52,7 @@ export default function App() {
       const data = await res.json();
       if (!data.tracks?.length) return;
       setNowPlaying({
+        key: item.canonical_album_key || item.key,
         artist: item.artist,
         album: item.album,
         cover: data.cover || item.cover_url,
@@ -176,7 +177,7 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-4">
         {tab === "crate" && <CrateDigger onPlay={playAlbum} onTriage={triageAlbum} />}
-        {tab === "universe" && <SonicUniverse onPlay={playAlbum} onTriage={triageAlbum} />}
+        {tab === "universe" && <SonicUniverse onPlay={playAlbum} onTriage={triageAlbum} nowPlaying={nowPlaying} isPlaying={isPlaying} />}
         {tab === "scene" && <SceneLab />}
       </main>
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Play, ZoomIn, ZoomOut, RotateCcw, Search, Maximize2, Minimize2, Sparkles } from "lucide-react";
+import { Play, Pause, ZoomIn, ZoomOut, RotateCcw, Search, Maximize2, Minimize2, Sparkles, Clock } from "lucide-react";
 
 const NEBULA_PALETTE = [
   { rgb: "99,102,241", label: "#a5b4fc" },  // Indigo
@@ -95,8 +95,9 @@ function computeNebulae(pts, proj) {
   }).filter(Boolean);
 }
 
-export default function SonicUniverse({ onPlay, onTriage }) {
+export default function SonicUniverse({ onPlay, onTriage, nowPlaying, isPlaying }) {
   const [points, setPoints] = useState([]);
+  const [yearlyCentroids, setYearlyCentroids] = useState([]);
   const [proj, setProj] = useState("umap"); // 'umap' | 'thayer'
   const [filter, setFilter] = useState("all"); // 'all' | 'fav' | 'unheard' | 'live'
   const [selected, setSelected] = useState(null);
@@ -104,6 +105,9 @@ export default function SonicUniverse({ onPlay, onTriage }) {
   const [layers, setLayers] = useState({ clap: true, scene: true, session: true });
   const [nebulaOn, setNebulaOn] = useState(true);
   const [stargaze, setStargaze] = useState(false);
+  const [timeMachine, setTimeMachine] = useState(false);
+  const [tmYear, setTmYear] = useState(2026);
+  const [tmPlaying, setTmPlaying] = useState(false);
   const [hover, setHover] = useState(null);
   const [hoverRayKey, setHoverRayKey] = useState(null);
   const [searchQ, setSearchQ] = useState("");
@@ -119,26 +123,40 @@ export default function SonicUniverse({ onPlay, onTriage }) {
     fetch("/api/universe").then(r => r.json()).then(d => {
       const pts = d.points || [];
       setPoints(pts);
+      setYearlyCentroids(d.yearly_centroids || []);
       const def = pts.find(p => p.artist.toLowerCase().includes("saddest landscape") && p.umap_x != null) || pts.find(p => p.is_fav && p.umap_x != null);
       if (def) setSelected(def);
     });
   }, []);
 
-  // Gentle low-CPU pulsar heartbeat (~15fps) only when zoomed into undiscovered stars
+  // Gentle animation loop when zoomed in (undiscovered pulsars) OR playing audio (Starlight Audio Ripple)
+  const animateCanvas = zoom >= 1.35 || (isPlaying && Boolean(nowPlaying?.key));
   useEffect(() => {
-    if (zoom < 1.35) return;
+    if (!animateCanvas) return;
     let frameId;
     let last = 0;
     const tick = now => {
-      if (now - last > 70) {
+      if (now - last > 50) {
         last = now;
-        setPulsePhase((now * 0.0022) % (Math.PI * 2));
+        setPulsePhase((now * 0.0026) % (Math.PI * 2));
       }
       frameId = requestAnimationFrame(tick);
     };
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, [zoom >= 1.35]);
+  }, [animateCanvas]);
+
+  const tmMinYear = yearlyCentroids.length ? yearlyCentroids[0].year : 2014;
+  const tmMaxYear = yearlyCentroids.length ? yearlyCentroids[yearlyCentroids.length - 1].year : 2026;
+
+  // Time Machine auto-play timer (1.1s per year)
+  useEffect(() => {
+    if (!timeMachine || !tmPlaying) return;
+    const id = setInterval(() => {
+      setTmYear(y => (y >= tmMaxYear ? tmMinYear : y + 1));
+    }, 1150);
+    return () => clearInterval(id);
+  }, [timeMachine, tmPlaying, tmMinYear, tmMaxYear]);
 
   useEffect(() => {
     if (!selected) { setNeighbors({ clap: [], scene: [], session: [] }); return; }
@@ -387,9 +405,10 @@ export default function SonicUniverse({ onPlay, onTriage }) {
       });
     }
 
-    // 7. Spectral Stars + Soft Atmospheric Blooms + Undiscovered Pulsars
+    // 7. Spectral Stars + Soft Atmospheric Blooms + Undiscovered Pulsars + Time Machine States
     const deepLabels = [];
     const pulseWave = 0.5 + 0.5 * Math.sin(pulsePhase);
+    const rippleNorm = (pulsePhase / (Math.PI * 2)) % 1;
 
     visible.forEach(p => {
       const { x, y } = toXY(p, w, h);
@@ -397,24 +416,62 @@ export default function SonicUniverse({ onPlay, onTriage }) {
       const isSel = selected?.key === p.key;
       const isHov = hover?.key === p.key || hoverRayKey === p.key;
       const isConn = connectedKeys.has(p.key);
-      const dim = selected && !isSel && !isConn && !isHov;
+      const isPlayingStar = Boolean(isPlaying && nowPlaying?.key === p.key);
+
+      // Time Machine temporal visibility
+      let tmDim = false;
+      let tmBornThisYear = false;
+      let tmLiveThisYear = false;
+      if (timeMachine) {
+        const fy = p.first_year || p.year || 9999;
+        if (p.unheard || fy > tmYear) {
+          tmDim = true;
+        } else if (fy === tmYear) {
+          tmBornThisYear = true;
+        }
+        if (p.concert_years && p.concert_years.includes(tmYear)) {
+          tmLiveThisYear = true;
+        }
+      }
+
+      const dim = tmDim || (!timeMachine && selected && !isSel && !isConn && !isHov && !isPlayingStar);
 
       const baseScale = Math.min(1.45, 0.92 + Math.log1p(zoom) * 0.25);
       const giantBoost = p.plays >= 120 ? 1.35 : p.plays >= 40 ? 1.12 : 1.0;
 
+      // Starlight Audio Ripple around the currently playing album star
+      if (isPlayingStar) {
+        for (let k = 0; k < 3; k++) {
+          const ph = (rippleNorm + k / 3) % 1;
+          const rr = 8 + ph * 34;
+          ctx.beginPath();
+          ctx.arc(x, y, rr, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(129,140,248,${(1 - ph) * 0.78})`;
+          ctx.lineWidth = 1.6 * (1 - ph * 0.4);
+          ctx.stroke();
+        }
+      }
+
+      // Time Machine live concert orbit ring for bands seen live in `tmYear`
+      if (tmLiveThisYear) {
+        ctx.beginPath();
+        ctx.arc(x, y, 10 + pulseWave * 3.5, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(244,114,182,0.88)";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
       if (p.unheard) {
         const r = (isSel ? 7.5 : isHov ? 6.5 : isConn ? 5.2 : 3.2) * baseScale;
-        // Soft emerald bloom
         const glowR = r * (isSel ? 3.8 : isConn || isHov ? 3.0 : 2.3);
         const g = ctx.createRadialGradient(x, y, 0, x, y, glowR);
-        g.addColorStop(0, `rgba(16,185,129,${dim ? 0.14 : 0.45})`);
+        g.addColorStop(0, `rgba(16,185,129,${tmDim ? 0.04 : dim ? 0.14 : 0.45})`);
         g.addColorStop(1, "rgba(16,185,129,0)");
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(x, y, glowR, 0, Math.PI * 2);
         ctx.fill();
 
-        // Gentle breathing pulsar ring when zoomed in or connected
         if ((zoom >= 1.55 || isConn || isSel) && !dim) {
           ctx.beginPath();
           ctx.arc(x, y, r + 2.5 + pulseWave * 3.8, 0, Math.PI * 2);
@@ -423,47 +480,53 @@ export default function SonicUniverse({ onPlay, onTriage }) {
           ctx.stroke();
         }
 
-        // Crisp diamond star core
         ctx.save();
         ctx.translate(x, y);
         ctx.rotate(Math.PI / 4);
         ctx.fillStyle = isSel || isHov ? "#ecfdf5" : "#10b981";
-        ctx.globalAlpha = dim ? 0.32 : 0.96;
+        ctx.globalAlpha = tmDim ? 0.08 : dim ? 0.32 : 0.96;
         ctx.fillRect(-r / 2, -r / 2, r, r);
-        if (isSel || isHov || isConn) {
+        if ((isSel || isHov || isConn) && !tmDim) {
           ctx.strokeStyle = isSel || isHov ? "#ffffff" : "#6ee7b7";
           ctx.lineWidth = isSel || isHov ? 1.6 : 1.1;
           ctx.strokeRect(-r / 2, -r / 2, r, r);
         }
         ctx.restore();
       } else {
-        const r = (isSel ? 6.2 : isHov ? 5.4 : isConn ? 4.4 : (p.is_fav ? 3.6 : 2.5)) * baseScale * giantBoost;
-        const glowRgb = isSel ? "129,140,248" : (p.is_fav ? "245,158,11" : "96,165,250");
-        const glowR = r * (isSel ? 4.2 : p.is_fav ? 3.2 : 2.5);
+        const r = (isSel ? 6.2 : isHov ? 5.4 : tmBornThisYear ? 5.0 : isConn ? 4.4 : (p.is_fav ? 3.6 : 2.5)) * baseScale * giantBoost;
+        const glowRgb = isPlayingStar
+          ? "56,189,248"
+          : tmBornThisYear
+          ? "251,191,36"
+          : isSel
+          ? "129,140,248"
+          : p.is_fav
+          ? "245,158,11"
+          : "96,165,250";
+        const glowR = r * (isSel || isPlayingStar ? 4.4 : tmBornThisYear ? 3.8 : p.is_fav ? 3.2 : 2.5);
         const g = ctx.createRadialGradient(x, y, 0, x, y, glowR);
-        g.addColorStop(0, `rgba(${glowRgb},${dim ? 0.14 : isSel ? 0.55 : 0.42})`);
+        g.addColorStop(0, `rgba(${glowRgb},${tmDim ? 0.04 : dim ? 0.14 : isSel || tmBornThisYear ? 0.62 : 0.42})`);
         g.addColorStop(1, `rgba(${glowRgb},0)`);
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(x, y, glowR, 0, Math.PI * 2);
         ctx.fill();
 
-        // Bright star body + hot white pinpoint core
         ctx.beginPath();
         ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.fillStyle = isSel ? "#c7d2fe" : (p.is_fav ? "#fbbf24" : "#60a5fa");
-        ctx.globalAlpha = dim ? 0.34 : 0.96;
+        ctx.fillStyle = isPlayingStar ? "#38bdf8" : tmBornThisYear ? "#fde68a" : isSel ? "#c7d2fe" : (p.is_fav ? "#fbbf24" : "#60a5fa");
+        ctx.globalAlpha = tmDim ? 0.08 : dim ? 0.34 : 0.96;
         ctx.fill();
 
-        if (!dim && (p.is_fav || isSel || isHov || isConn)) {
+        if (!dim && (p.is_fav || isSel || isHov || isConn || tmBornThisYear || isPlayingStar)) {
           ctx.beginPath();
           ctx.arc(x, y, Math.max(1.1, r * 0.42), 0, Math.PI * 2);
           ctx.fillStyle = "#ffffff";
-          ctx.globalAlpha = 0.9;
+          ctx.globalAlpha = 0.92;
           ctx.fill();
         }
 
-        if (p.seen_live || isSel || isHov || isConn) {
+        if ((p.seen_live || isSel || isHov || isConn) && !tmDim) {
           ctx.beginPath();
           ctx.arc(x, y, r + 0.8, 0, Math.PI * 2);
           ctx.strokeStyle = isSel || isHov ? "#ffffff" : (p.seen_live ? "#f472b6" : "#c7d2fe");
@@ -473,11 +536,58 @@ export default function SonicUniverse({ onPlay, onTriage }) {
         }
       }
 
-      // Collect non-overlapping star labels when zoomed deep into space
-      if (zoom >= 2.8 && (isSel || isHov || isConn || p.is_fav || p.unheard)) {
-        deepLabels.push({ x, y, text: p.artist, priority: isSel ? 3 : isConn ? 2 : 1, unheard: p.unheard });
+      if ((zoom >= 2.8 || tmLiveThisYear) && !tmDim && (isSel || isHov || isConn || p.is_fav || p.unheard || tmLiveThisYear)) {
+        deepLabels.push({ x, y, text: p.artist, priority: tmLiveThisYear ? 4 : isSel ? 3 : isConn ? 2 : 1, unheard: p.unheard });
       }
     });
+
+    // 7b. Cosmic Taste-Drift Comet Trajectory (2014 -> tmYear) when Time Machine is ON in UMAP mode
+    if (timeMachine && proj === "umap" && yearlyCentroids.length > 1) {
+      const trail = yearlyCentroids.filter(c => c.year <= tmYear);
+      if (trail.length > 0) {
+        const ptsXY = trail.map(c => {
+          const { bx, by } = dataToBaseXY(c.x, c.y, w, h);
+          return {
+            year: c.year,
+            x: (bx - w / 2) * zoom + w / 2 + pan.x,
+            y: (by - h / 2) * zoom + h / 2 + pan.y,
+          };
+        });
+        ctx.save();
+        for (let i = 1; i < ptsXY.length; i++) {
+          const a = ptsXY[i - 1], b = ptsXY[i];
+          const frac = i / Math.max(1, ptsXY.length - 1);
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.strokeStyle = `rgba(251,191,36,${0.25 + frac * 0.65})`;
+          ctx.lineWidth = 1.4 + frac * 2.2;
+          ctx.stroke();
+        }
+        ptsXY.forEach((pt, idx) => {
+          const isHead = idx === ptsXY.length - 1;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, isHead ? 5.5 : 2.6, 0, Math.PI * 2);
+          ctx.fillStyle = isHead ? "#fef3c7" : "#f59e0b";
+          ctx.fill();
+          if (isHead) {
+            const hg = ctx.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, 24);
+            hg.addColorStop(0, "rgba(251,191,36,0.75)");
+            hg.addColorStop(1, "rgba(251,191,36,0)");
+            ctx.fillStyle = hg;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, 24, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          if (isHead || idx === 0 || pt.year % 3 === 0) {
+            ctx.font = "600 10px ui-monospace, SFMono-Regular, monospace";
+            ctx.fillStyle = isHead ? "#fef3c7" : "rgba(252,211,77,0.75)";
+            ctx.fillText(String(pt.year), pt.x + 8, pt.y - 6);
+          }
+        });
+        ctx.restore();
+      }
+    }
 
     // 8. Delicate deep-zoom star labels (collision-culled so zero clutter!)
     if (deepLabels.length) {
@@ -519,7 +629,7 @@ export default function SonicUniverse({ onPlay, onTriage }) {
     }
 
     ctx.globalAlpha = 1;
-  }, [visible, proj, zoom, pan, selected, hover, hoverRayKey, activeRays, connectedKeys, byKey, nebulae, nebulaOn, pulsePhase, stargaze]);
+  }, [visible, proj, zoom, pan, selected, hover, hoverRayKey, activeRays, connectedKeys, byKey, nebulae, nebulaOn, pulsePhase, stargaze, timeMachine, tmYear, yearlyCentroids, nowPlaying, isPlaying]);
 
   function findHit(e) {
     const cv = canvasRef.current;
@@ -588,6 +698,19 @@ export default function SonicUniverse({ onPlay, onTriage }) {
               <Sparkles className="w-3 h-3" /> Nebulae
             </button>
           )}
+          <button
+            onClick={() => {
+              setTimeMachine(v => {
+                if (!v) setTmYear(tmMinYear);
+                else setTmPlaying(false);
+                return !v;
+              });
+            }}
+            className={`px-2 py-0.5 rounded border text-[11px] flex items-center gap-1 ${timeMachine ? "border-amber-400/80 bg-amber-500/20 text-amber-200" : "border-slate-800 text-slate-400 hover:border-slate-600"}`}
+            title="Listening Time Machine (2014 -> 2026 Taste-Drift Comet & Live Concert Years)"
+          >
+            <Clock className="w-3 h-3" /> Time Machine
+          </button>
           <button onClick={() => setZoom(z => Math.min(8, z * 1.3))} className="p-1 rounded bg-slate-900 border border-slate-800 hover:border-slate-600" title="Zoom In"><ZoomIn className="w-3.5 h-3.5" /></button>
           <button onClick={() => setZoom(z => Math.max(0.7, z / 1.3))} className="p-1 rounded bg-slate-900 border border-slate-800 hover:border-slate-600" title="Zoom Out"><ZoomOut className="w-3.5 h-3.5" /></button>
           <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} className="p-1 rounded bg-slate-900 border border-slate-800 hover:border-slate-600" title="Reset View"><RotateCcw className="w-3.5 h-3.5" /></button>
@@ -600,6 +723,33 @@ export default function SonicUniverse({ onPlay, onTriage }) {
           </button>
         </div>
       </div>
+
+      {timeMachine && (
+        <div className="rounded-xl border border-amber-500/30 bg-[#0d1220] px-4 py-2 flex flex-wrap items-center gap-3 text-xs">
+          <button
+            onClick={() => setTmPlaying(p => !p)}
+            className="flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 hover:bg-amber-500/30 font-medium"
+          >
+            {tmPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            {tmPlaying ? "Pause" : "Drift"}
+          </button>
+          <span className="font-mono text-base font-bold text-amber-300 w-12">{tmYear}</span>
+          <input
+            type="range"
+            min={tmMinYear}
+            max={tmMaxYear}
+            step={1}
+            value={tmYear}
+            onChange={e => { setTmPlaying(false); setTmYear(Number(e.target.value)); }}
+            className="flex-1 min-w-[160px] accent-amber-400 cursor-pointer"
+          />
+          <div className="text-[11px] font-mono text-slate-400 flex items-center gap-3">
+            <span><span className="text-amber-200">{visible.filter(p => !p.unheard && (p.first_year || p.year) === tmYear).length}</span> new albums</span>
+            <span><span className="text-pink-300">{new Set(visible.filter(p => p.concert_years?.includes(tmYear)).map(p => p.artist_norm)).size}</span> artists seen live</span>
+            <span className="text-amber-300/80">✦ golden comet = taste centroid</span>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div

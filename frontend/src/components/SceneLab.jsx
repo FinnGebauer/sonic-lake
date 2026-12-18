@@ -212,6 +212,7 @@ export default function SceneLab() {
   const [lab, setLab] = useState(null);
   const [artistQuery, setArtistQuery] = useState("Foxing");
   const [graph, setGraph] = useState(null);
+  const [activeOnly, setActiveOnly] = useState(true);
 
   useEffect(() => {
     fetch("/api/listening-lab").then(r => r.json()).then(setLab);
@@ -311,18 +312,53 @@ export default function SceneLab() {
           </div>
 
           <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5">
-            <h3 className="text-sm font-semibold">Live Concert Wishlist (Never Seen Live)</h3>
-            <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1 text-xs">
-              {lab.live_wishlist.map(w => (
-                <div key={w.artist} className="p-2 rounded bg-slate-900/70 border border-slate-800 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-medium truncate">{w.artist}</div>
-                    <div className="text-[11px] font-mono text-slate-400">{w.span} · {w.albums} albums</div>
-                  </div>
-                  <span className="font-mono text-pink-400 shrink-0">{w.plays}p</span>
-                </div>
-              ))}
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">Live Concert Wishlist</h3>
+              <button
+                onClick={() => setActiveOnly(v => !v)}
+                className={`text-[10px] font-mono px-2 py-0.5 rounded border transition ${
+                  activeOnly
+                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                    : "border-slate-700 bg-slate-900 text-slate-400"
+                }`}
+                title="Hide disbanded bands & deceased artists (via MusicBrainz life-span)"
+              >
+                {activeOnly ? "Touring Only" : "All Acts"}
+              </button>
             </div>
+            {(() => {
+              const endedCount = lab.live_wishlist.filter(w => w.ended).length;
+              const rows = activeOnly ? lab.live_wishlist.filter(w => !w.ended) : lab.live_wishlist;
+              return (
+                <>
+                  {endedCount > 0 && (
+                    <div className="text-[11px] text-slate-400">
+                      {activeOnly
+                        ? `Hiding ${endedCount} disbanded / deceased acts`
+                        : `Showing all ${lab.live_wishlist.length} (${endedCount} ended)`}
+                    </div>
+                  )}
+                  <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1 text-xs">
+                    {rows.slice(0, 35).map(w => (
+                      <div key={w.artist} className={`p-2 rounded border flex items-center justify-between gap-2 ${w.ended ? "bg-slate-950/60 border-slate-800/60 opacity-65" : "bg-slate-900/70 border-slate-800"}`}>
+                        <div className="min-w-0">
+                          <div className="font-medium truncate flex items-center gap-1.5">
+                            <span className="truncate">{w.artist}</span>
+                            {w.ended && (
+                              <span className="text-[9px] font-mono px-1 py-0 rounded bg-slate-800 text-slate-400 shrink-0">
+                                {w.artist_type === "Person" ? "Deceased" : "Ended"}{w.end_date ? ` ${w.end_date.slice(0, 4)}` : ""}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-400">{w.span} · {w.albums} albums</div>
+                        </div>
+                        <span className="font-mono text-pink-400 shrink-0">{w.plays}p</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

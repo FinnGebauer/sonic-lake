@@ -286,10 +286,34 @@ def api_vibe(req: VibeReq) -> dict:
 
 @app.get("/api/universe")
 def api_universe() -> dict:
-    """Return combined 2D CLAP UMAP + Thayer Plane dataset for interactive Sonic Universe map."""
+    """Return combined 2D CLAP UMAP + Thayer Plane dataset + 2014–2026 Time Machine comet path."""
     con = get_con()
     towers = get_towers()
     triage = get_triage_map()
+
+    # Load exact concert years per normalized artist from raw_concerts.parquet
+    concert_years_map: dict[str, list[int]] = {}
+    concerts_pq = ROOT / "data" / "bronze" / "raw_concerts.parquet"
+    if concerts_pq.exists():
+        c_rows = con.execute(f"""
+            select artist, support, concert_date
+            from read_parquet('{concerts_pq}')
+            where concert_date is not null and length(concert_date) >= 4
+        """).fetchall()
+        for art, sup, cdate in c_rows:
+            try:
+                cyr = int(str(cdate)[:4])
+            except ValueError:
+                continue
+            names = [art or ""]
+            if sup:
+                names.extend(s.strip() for s in str(sup).replace("&", ",").split(","))
+            for nm in names:
+                an = ranker.norm_text(nm)
+                if an:
+                    concert_years_map.setdefault(an, [])
+                    if cyr not in concert_years_map[an]:
+                        concert_years_map[an].append(cyr)
 
     rows = con.execute("""
         select
@@ -310,13 +334,48 @@ def api_universe() -> dict:
             coalesce(e.genres, u.genres, '') as genres,
             coalesce(u.popularity, e.popularity) as pop,
             coalesce(u.best_cover_url, p.cover_big, p.cover_medium) as cover,
-            p.deezer_album_id
+            p.deezer_album_id,
+            coalesce(extract(year from e.first_played_at)::int, e.musicdb_year) as first_yr,
+            coalesce(extract(year from e.last_played_at)::int, e.musicdb_year) as last_yr
         from main_gold.mart_album_engagement e
         full outer join main_gold.mart_unheard_candidates u on e.canonical_album_key = u.canonical_album_key
         left join main_silver.stg_album_previews p on coalesce(e.canonical_album_key, u.canonical_album_key) = p.canonical_album_key
-        where coalesce(e.in_musicdb, false) or coalesce(u.is_unheard_album, false)
+        where coalesce(e.in_musicdb, false)
+           or coalesce(u.is_unheard_album, false)
+           or p.has_previews
+    """).fetchall()
+
+    # Compute play-weighted 2014–2026 UMAP centroid trajectory ("Taste Drift Comet")
+    yr_rows = con.execute("""
+        select listen_year, canonical_album_key, count(*) as plays
+        from main_silver.int_listening_sessions
+        where canonical_album_key is not null and listen_year >= 2014
+        group by listen_year, canonical_album_key
     """).fetchall()
     con.close()
+
+    yr_acc: dict[int, list[float]] = {}
+    for lyr, ckey, plays in yr_rows:
+        cinfo = towers["clap"].get(ckey)
+        if not cinfo:
+            continue
+        w = float(plays)
+        acc = yr_acc.setdefault(int(lyr), [0.0, 0.0, 0.0, 0.0])
+        acc[0] += cinfo["umap_x"] * w
+        acc[1] += cinfo["umap_y"] * w
+        acc[2] += w
+        acc[3] += 1.0
+    yearly_centroids = [
+        {
+            "year": yr,
+            "x": round(acc[0] / acc[2], 3),
+            "y": round(acc[1] / acc[2], 3),
+            "plays": int(acc[2]),
+            "albums": int(acc[3]),
+        }
+        for yr, acc in sorted(yr_acc.items())
+        if acc[2] > 0
+    ]
 
     points = []
     for r in rows:
@@ -335,6 +394,9 @@ def api_universe() -> dict:
             "unheard": bool(r[7]),
             "plays": int(r[8] or 0),
             "seen_live": bool(r[9]),
+            "concert_years": sorted(concert_years_map.get(r[3], [])),
+            "first_year": int(r[18]) if r[18] else None,
+            "last_year": int(r[19]) if r[19] else None,
             "energy": r[10],
             "valence": r[11],
             "acousticness": r[12],
@@ -348,7 +410,7 @@ def api_universe() -> dict:
             "sonic_spread": round(cinfo["spread"], 3) if cinfo else None,
             "triage_status": triage.get(k),
         })
-    return {"count": len(points), "points": points}
+    return {"count": len(points), "points": points, "yearly_centroids": yearly_centroids}
 
 
 @app.get("/api/neighbors")
@@ -532,14 +594,30 @@ def api_listening_lab() -> dict:
             limit 30
         """).fetchall()
     ]
+    lifespan_map: dict[str, tuple[bool, str, str]] = {}
+    ls_pq = ROOT / "data" / "bronze" / "raw_artist_lifespans.parquet"
+    if ls_pq.exists():
+        for lr in con.execute(f"select artist_norm, ended, end_date, artist_type from read_parquet('{ls_pq}')").fetchall():
+            lifespan_map[lr[0]] = (bool(lr[1]), lr[2] or "", lr[3] or "")
+
     wishlist = [
-        {"artist": r[0], "plays": r[1], "albums": r[2], "musicdb_favs": r[3], "span": f"{r[4]}–{r[5]}"}
+        {
+            "artist": r[0],
+            "artist_norm": r[1],
+            "plays": r[2],
+            "albums": r[3],
+            "musicdb_favs": r[4],
+            "span": f"{r[5]}–{r[6]}",
+            "ended": lifespan_map.get(r[1], (False, "", ""))[0],
+            "end_date": lifespan_map.get(r[1], (False, "", ""))[1],
+            "artist_type": lifespan_map.get(r[1], (False, "", ""))[2],
+        }
         for r in con.execute("""
-            select artist, total_plays, albums_played, musicdb_favorites, first_year, last_year
+            select artist, artist_norm, total_plays, albums_played, musicdb_favorites, first_year, last_year
             from main_gold.mart_concerts_crossover
             where not seen_live and total_plays > 0
             order by total_plays desc
-            limit 25
+            limit 60
         """).fetchall()
     ]
     archetypes = [

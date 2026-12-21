@@ -95,7 +95,7 @@ function computeNebulae(pts, proj) {
   }).filter(Boolean);
 }
 
-export default function SonicUniverse({ onPlay, onTriage, nowPlaying, isPlaying }) {
+export default function SonicUniverse({ onPlay, onTriage, nowPlaying, isPlaying, focusArtist, onFocused }) {
   const [points, setPoints] = useState([]);
   const [yearlyCentroids, setYearlyCentroids] = useState([]);
   const [proj, setProj] = useState("umap"); // 'umap' | 'thayer'
@@ -258,6 +258,17 @@ export default function SonicUniverse({ onPlay, onTriage, nowPlaying, isPlaying 
   }
 
   useEffect(() => () => { if (flyRef.current) cancelAnimationFrame(flyRef.current); }, []);
+
+  // Support jumping straight from Scenealogy -> Galaxy star!
+  useEffect(() => {
+    if (!focusArtist || !visible.length) return;
+    const q = focusArtist.trim().toLowerCase();
+    const hit = visible.find(p => p.artist.toLowerCase() === q) || visible.find(p => p.artist.toLowerCase().includes(q));
+    if (hit) {
+      warpToStar(hit, 2.5);
+    }
+    if (onFocused) onFocused();
+  }, [focusArtist, visible.length]);
 
   const activeRays = useMemo(() => {
     const list = [];

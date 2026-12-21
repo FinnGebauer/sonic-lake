@@ -352,6 +352,8 @@ def recommend_unheard(
         where.append("is_brand_new_artist")
     if pool == "out_of_bubble":
         where.append("candidate_pool = 'out_of_bubble'")
+        if max_pop is None or max_pop >= 12:
+            where.append("coalesce(popularity, 0) >= 8")
     elif pool == "scene_graph":
         where.append("candidate_pool in ('scene_graph', 'both')")
     if era and era != "all":

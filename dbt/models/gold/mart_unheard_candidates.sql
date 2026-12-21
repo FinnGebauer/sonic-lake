@@ -58,6 +58,7 @@ keyed_cat as (
         *
     from catalog
     where artist_norm != '' and album_norm != ''
+      and not regexp_matches(lower(album || ' ' || artist), '(podcast|meditation|sleep sounds|white noise|lullaby|calm and stillness|study music)')
 ),
 
 pool_flags as (

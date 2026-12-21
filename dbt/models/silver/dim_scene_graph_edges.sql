@@ -1,7 +1,7 @@
 -- Unified weighted Scene Genealogy Graph edges across:
---   1. MusicBrainz band members, side projects, collaborators, producers, and indie labels
---   2. ListenBrainz Labs community session-based similar artists
---   3. Shared indie labels from MusicDB and External Catalog
+--   1. MusicBrainz band members, side projects, collaborators, and labels
+--   2. Release-level MusicBrainz studio producers, recording engineers, and mixers
+--   3. ListenBrainz Labs community session-based similar artists
 
 with mb_rels as (
     select
@@ -15,7 +15,7 @@ with mb_rels as (
         case
             when rel_type = 'side_project_band' then 3.5
             when rel_type = 'member of band' then 3.0
-            when rel_type = 'producer' then 3.0
+            when rel_type = 'producer' then 3.5
             when rel_type = 'collaboration' then 2.5
             when rel_type = 'subgroup' then 2.5
             when target_kind = 'label' then 1.5
@@ -25,6 +25,28 @@ with mb_rels as (
     from read_parquet('../data/bronze/raw_mb_relations.parquet')
     where {{ norm_text('src_name') }} != '' and {{ norm_text('target_name') }} != ''
       and {{ norm_text('src_name') }} != {{ norm_text('target_name') }}
+),
+
+mb_prods as (
+    select
+        {{ norm_text('artist_name') }} as src_node,
+        artist_name as src_label,
+        'artist' as src_kind,
+        {{ norm_text('producer_name') }} as dst_node,
+        producer_name as dst_label,
+        'producer' as dst_kind,
+        case
+            when role in ('producer', 'co-producer') then 'produced_by'
+            else 'engineered_by'
+        end as edge_type,
+        case
+            when role in ('producer', 'co-producer') then 3.8
+            else 3.1
+        end as edge_weight,
+        'musicbrainz_credits' as source
+    from read_parquet('../data/bronze/raw_mb_producers.parquet')
+    where {{ norm_text('artist_name') }} != '' and {{ norm_text('producer_name') }} != ''
+      and {{ norm_text('artist_name') }} != {{ norm_text('producer_name') }}
 ),
 
 lb_sim as (
@@ -45,6 +67,8 @@ lb_sim as (
 
 unioned as (
     select * from mb_rels
+    union all
+    select * from mb_prods
     union all
     select * from lb_sim
 )

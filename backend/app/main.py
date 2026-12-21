@@ -540,48 +540,253 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
 
 
 @app.get("/api/scene-graph")
-def api_scene_graph(artist: str = Query("the saddest landscape")) -> dict:
-    """Return MusicBrainz scene lineage + ListenBrainz edges + Session Item2Vec neighbors for an artist."""
+def api_scene_graph(artist: str = Query("Foxing")) -> dict:
+    """Return Playable Scenealogy graph: studio producers, band members, indie labels,
+    scene peers, and 12-year Session Item2Vec neighbors with playable album metadata per node."""
     con = get_con()
     towers = get_towers()
-    anorm = ranker.norm_text(artist)
+    triage = get_triage_map()
+    qnorm = ranker.norm_text(artist)
 
-    edges = con.execute("""
+    # 1. Fetch direct edges touching qnorm (supports artist, producer, OR label center!)
+    raw_edges = con.execute("""
         select src_node, src_label, src_kind, dst_node, dst_label, dst_kind, edge_type, edge_weight
         from main_silver.dim_scene_graph_edges
         where src_node = ? or dst_node = ?
         order by edge_weight desc
-        limit 45
-    """, [anorm, anorm]).fetchall()
+        limit 90
+    """, [qnorm, qnorm]).fetchall()
 
-    # Session Item2Vec nearest neighbors
+    # Also add shared indie-label links from MusicDB + Unheard Catalog for the center artist
+    lbl_rows = con.execute("""
+        with my_labels as (
+            select distinct lower(trim(label)) as lnorm, label
+            from (
+                select artist_norm, label from main_silver.stg_musicdb_albums where artist_norm = ?
+                union all
+                select artist_norm, label from main_gold.mart_unheard_candidates where artist_norm = ?
+            )
+            where label is not null and trim(label) != ''
+        )
+        select lnorm, any_value(label) as label from my_labels group by lnorm limit 6
+    """, [qnorm, qnorm]).fetchall()
+    major_skip = ("columbia", "universal", "sony", "warner", "atlantic", "interscope", "republic", "island", "capitol", "rca", "epic")
+    label_edges = []
+    for lnorm, lname in lbl_rows:
+        if any(m in lnorm for m in major_skip):
+            continue
+        label_edges.append((qnorm, artist, "artist", lnorm, lname, "label", "released_on", 2.2))
+
+    # If center itself IS a label, find artists on that label!
+    center_kind = "artist"
+    center_label = artist
+    for e in raw_edges:
+        if e[0] == qnorm:
+            center_kind = e[2]
+            center_label = e[1] or artist
+            break
+        if e[3] == qnorm:
+            center_kind = e[5]
+            center_label = e[4] or artist
+            break
+
+    def classify_lens(etype: str, okind: str) -> str:
+        if okind == "producer" or etype in ("produced_by", "engineered_by", "producer"):
+            return "producer"
+        if okind == "label" or etype in ("released_on", "label"):
+            return "label"
+        if etype in ("member of band", "side_project_band", "subgroup", "collaboration"):
+            return "member"
+        return "peer"
+
+    # Normalize edges so `other` is always the neighbor relative to qnorm
+    formatted_edges = []
+    neighbor_norms: set[str] = {qnorm}
+    seen_edge_keys: set[tuple[str, str, str]] = set()
+    for src, slbl, skind, dst, dlbl, dkind, etype, weight in list(raw_edges) + label_edges:
+        if src == qnorm:
+            onorm, olbl, okind = dst, dlbl, dkind
+        else:
+            onorm, olbl, okind = src, slbl, skind
+        if not onorm or onorm == qnorm:
+            continue
+        lens = classify_lens(etype, okind)
+        ek = (onorm, okind, lens)
+        if ek in seen_edge_keys:
+            continue
+        seen_edge_keys.add(ek)
+        neighbor_norms.add(onorm)
+        formatted_edges.append({
+            "src": center_label,
+            "src_norm": qnorm,
+            "dst": olbl or onorm,
+            "dst_norm": onorm,
+            "dst_kind": okind,
+            "type": etype,
+            "lens": lens,
+            "weight": round(float(weight or 1.0), 2),
+        })
+
+    # 2. Session Item2Vec nearest neighbors (for artist centers)
     i2v_nbrs = []
-    if anorm in towers["i2v"]:
-        qv = towers["i2v"][anorm]
+    if center_kind == "artist" and qnorm in towers["i2v"]:
+        qv = towers["i2v"][qnorm]
         sims = []
         for other, ov in towers["i2v"].items():
-            if other == anorm:
-                continue
-            sims.append((float(np.dot(qv, ov)), other))
+            if other != qnorm:
+                sims.append((float(np.dot(qv, ov)), other))
         sims.sort(reverse=True)
-        lbl_map = {
-            r[0]: (r[1], r[2], r[3])
-            for r in con.execute(
-                "select artist_norm, artist, total_plays, seen_live from main_gold.mart_concerts_crossover"
-            ).fetchall()
-        }
-        for sc, other in sims[:12]:
-            info = lbl_map.get(other, (other, 0, False))
-            i2v_nbrs.append({"artist_norm": other, "artist": info[0], "cosine": round(sc, 3), "plays": int(info[1]), "seen_live": bool(info[2])})
+        for sc, other in sims[:10]:
+            neighbor_norms.add(other)
+            i2v_nbrs.append({"artist_norm": other, "cosine": round(sc, 3)})
+
+    # 3. Hydrate plays, seen_live, is_unheard, and playable albums for every node in the neighborhood!
+    norm_list = list(neighbor_norms)
+    ph = ",".join("?" for _ in norm_list)
+
+    artist_stats: dict[str, tuple[str, int, bool]] = {}
+    for r in con.execute(
+        f"select artist_norm, artist, total_plays, seen_live from main_gold.mart_concerts_crossover where artist_norm in ({ph})",
+        norm_list,
+    ).fetchall():
+        artist_stats[r[0]] = (r[1], int(r[2] or 0), bool(r[3]))
+
+    # Hydrate Item2Vec names/plays
+    for n in i2v_nbrs:
+        st = artist_stats.get(n["artist_norm"])
+        n["artist"] = st[0] if st else n["artist_norm"]
+        n["plays"] = st[1] if st else 0
+        n["seen_live"] = st[2] if st else False
+
+    # Pull playable albums (unheard + heard) for every artist in `norm_list`
+    albums_by_artist: dict[str, list[dict]] = {}
+    alb_rows = con.execute(
+        f"""
+        select
+            coalesce(u.canonical_album_key, e.canonical_album_key) as k,
+            coalesce(u.artist_norm, e.artist_norm) as anorm,
+            coalesce(u.artist, e.artist) as artist,
+            coalesce(u.album, e.album) as album,
+            coalesce(u.release_year, e.musicdb_year, 0) as yr,
+            coalesce(e.total_plays, 0) as plays,
+            coalesce(u.is_unheard_album, false) as unheard,
+            coalesce(u.best_cover_url, p.cover_big, p.cover_medium) as cover,
+            p.deezer_album_id,
+            coalesce(u.spotify_url, '') as sp_url,
+            coalesce(u.label, e.label, '') as label
+        from main_gold.mart_unheard_candidates u
+        full outer join main_gold.mart_album_engagement e on u.canonical_album_key = e.canonical_album_key
+        left join main_silver.stg_album_previews p on coalesce(u.canonical_album_key, e.canonical_album_key) = p.canonical_album_key
+        where coalesce(u.artist_norm, e.artist_norm) in ({ph})
+          and (coalesce(u.is_unheard_album, false) or coalesce(e.in_musicdb, false) or coalesce(e.total_plays, 0) >= 15)
+        order by coalesce(u.is_unheard_album, false) desc, (p.deezer_album_id is not null) desc, coalesce(e.total_plays, 0) desc, coalesce(u.release_year, 0) desc
+        """,
+        norm_list,
+    ).fetchall()
+
+    for r in alb_rows:
+        lst = albums_by_artist.setdefault(r[1], [])
+        if len(lst) < 5:
+            lst.append({
+                "key": r[0],
+                "canonical_album_key": r[0],
+                "artist": r[2],
+                "album": r[3],
+                "year": int(r[4] or 0),
+                "plays": int(r[5] or 0),
+                "unheard": bool(r[6]),
+                "cover_url": r[7],
+                "deezer_album_id": r[8],
+                "spotify_url": r[9],
+                "label": r[10],
+                "triage_status": triage.get(r[0]),
+            })
+
+    # Attach plays/unheard status onto edges and build `nodes_meta`
+    nodes_meta: dict[str, dict] = {}
+    center_st = artist_stats.get(qnorm)
+    nodes_meta[qnorm] = {
+        "norm": qnorm,
+        "name": (center_st[0] if center_st else center_label),
+        "kind": center_kind,
+        "plays": center_st[1] if center_st else 0,
+        "seen_live": center_st[2] if center_st else False,
+        "is_unheard": (center_kind == "artist" and (not center_st or center_st[1] == 0)),
+        "albums": albums_by_artist.get(qnorm, []),
+    }
+
+    for e in formatted_edges:
+        dn = e["dst_norm"]
+        st = artist_stats.get(dn)
+        plays = st[1] if st else 0
+        seen = st[2] if st else False
+        is_unheard = (e["dst_kind"] == "artist" and plays == 0)
+        e["dst_plays"] = plays
+        e["dst_seen_live"] = seen
+        e["dst_is_unheard"] = is_unheard
+        if dn not in nodes_meta:
+            nodes_meta[dn] = {
+                "norm": dn,
+                "name": st[0] if st else e["dst"],
+                "kind": e["dst_kind"],
+                "plays": plays,
+                "seen_live": seen,
+                "is_unheard": is_unheard,
+                "albums": albums_by_artist.get(dn, []),
+            }
+
+    for n in i2v_nbrs:
+        dn = n["artist_norm"]
+        if dn not in nodes_meta:
+            nodes_meta[dn] = {
+                "norm": dn,
+                "name": n["artist"],
+                "kind": "artist",
+                "plays": n["plays"],
+                "seen_live": n["seen_live"],
+                "is_unheard": n["plays"] == 0,
+                "albums": albums_by_artist.get(dn, []),
+            }
+
+    # For producer nodes, attach albums by artists connected to that producer!
+    prod_norms = [k for k, v in nodes_meta.items() if v["kind"] == "producer"]
+    if prod_norms:
+        pph = ",".join("?" for _ in prod_norms)
+        p_links = con.execute(
+            f"""
+            select dst_node as pnorm, src_node as anorm
+            from main_silver.dim_scene_graph_edges
+            where dst_node in ({pph}) and dst_kind = 'producer'
+            """,
+            prod_norms,
+        ).fetchall()
+        for pn, an in p_links:
+            if an in albums_by_artist:
+                for alb in albums_by_artist[an][:2]:
+                    if len(nodes_meta[pn]["albums"]) < 6 and alb["key"] not in {x["key"] for x in nodes_meta[pn]["albums"]}:
+                        nodes_meta[pn]["albums"].append(alb)
+
+    # Top studio producers across the whole lake (quick-jump discovery pills!)
+    top_producers = [
+        {"norm": r[0], "name": r[1], "artist_count": int(r[2])}
+        for r in con.execute("""
+            select dst_node, any_value(dst_label) as name, count(distinct src_node) as n
+            from main_silver.dim_scene_graph_edges
+            where dst_kind = 'producer'
+            group by dst_node
+            order by n desc
+            limit 12
+        """).fetchall()
+    ]
 
     con.close()
     return {
-        "artist_norm": anorm,
-        "edges": [
-            {"src": e[1], "src_norm": e[0], "dst": e[4], "dst_norm": e[3], "dst_kind": e[5], "type": e[6], "weight": round(float(e[7]), 2)}
-            for e in edges
-        ],
+        "artist_norm": qnorm,
+        "center": nodes_meta[qnorm],
+        "edges": formatted_edges,
         "session_neighbors": i2v_nbrs,
+        "nodes_meta": nodes_meta,
+        "top_producers": top_producers,
     }
 
 

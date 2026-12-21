@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Graph-Independent ("Out-of-Bubble") External Album Catalog Crawler (v1.0).
+"""Graph-Independent ("Out-of-Bubble") Global Cult Album Crawler (v1.1).
 
-Builds a candidate album pool COMPLETELY DETACHED from the user's listening history
-and artist-similarity graph so Tower A (512-D LAION-CLAP neural audio similarity)
-can surface genuine left-field discoveries the scene graph never reached.
+Builds a geo-neutral candidate album pool COMPLETELY DETACHED from the user's listening
+history and artist-similarity graph so Tower A (512-D LAION-CLAP neural audio similarity)
+can surface genuine left-field cult discoveries the scene graph never reached.
 
-Combines two unbiased global sources (zero personal artist seeds):
-  1. Spotify broad Genre × Era track/album sampling across 20 diverse genres × 4 eras (1985–present)
-  2. Deezer global editorial genre charts & genre artist catalogs across 10 broad genres
+Uses explicit `market=US` across 28 global genres & underground subgenres × 4 eras (1985–present),
+avoiding geo-localized regional editorial charts.
 
 Saves deduplicated studio albums to `data/bronze/raw_unbiased_catalog.parquet` using
 the shared `pipelines/text_norm.py` normalization contract.
@@ -39,7 +38,7 @@ from text_norm import core_album_norm, norm_text  # noqa: E402
 
 console = Console()
 OUT_PATH = ROOT / "data" / "bronze" / "raw_unbiased_catalog.parquet"
-USER_AGENT = "SonicLake/1.0 (https://github.com/FinnGebauer/sonic-lake)"
+USER_AGENT = "SonicLake/1.1 (https://github.com/FinnGebauer/sonic-lake)"
 
 NOISE_TITLE_RE = re.compile(
     r"\b(live at|live in|live from|greatest hits|best of|anthology|collection|box set|"
@@ -49,7 +48,7 @@ NOISE_TITLE_RE = re.compile(
     re.I,
 )
 
-# Broad, diverse global musical genres (intentionally spanning outside any single user bubble!)
+# 28 global genres & cult underground subgenres (broad + left-field, zero personal artist seeds!)
 GLOBAL_GENRES = [
     "shoegaze",
     "post-rock",
@@ -67,9 +66,17 @@ GLOBAL_GENRES = [
     "jazz fusion",
     "neo-soul",
     "synth-pop",
-    "alt hip hop",
+    "abstract hip hop",
+    "boom bap",
+    "screamo",
+    "midwest emo",
+    "post-hardcore",
+    "sludge metal",
+    "blackgaze",
+    "sadcore",
     "emo",
     "folk rock",
+    "darkwave",
     "electronic",
 ]
 
@@ -78,18 +85,6 @@ ERAS = [
     ("1995-2004", 1995, 2004),
     ("2005-2014", 2005, 2014),
     ("2015-2026", 2015, datetime.date.today().year),
-]
-
-# Deezer public global genre IDs (Alternative, Rock, Electro, Folk, Jazz, Soul/Funk, Rap, Metal, Pop, Classical/Indie)
-DEEZER_GENRE_IDS = [
-    (85, "alternative"),
-    (152, "rock"),
-    (106, "electronic"),
-    (466, "folk"),
-    (129, "jazz"),
-    (169, "soul, funk"),
-    (116, "hip-hop"),
-    (464, "metal"),
 ]
 
 
@@ -135,7 +130,12 @@ class SpotifyPublicClient:
             self._auth()
         url = f"https://api.spotify.com/v1/{path.lstrip('/')}"
         for attempt in range(4):
-            r = self.client.get(url, headers={"Authorization": f"Bearer {self.token}"}, params=params)
+            try:
+                r = self.client.get(url, headers={"Authorization": f"Bearer {self.token}"}, params=params)
+            except httpx.HTTPError:
+                time.sleep(1.2 * (attempt + 1))
+                self.client = httpx.Client(timeout=20.0, headers={"User-Agent": USER_AGENT})
+                continue
             if r.status_code == 429:
                 wait = float(r.headers.get("Retry-After", "2"))
                 time.sleep(min(wait, 12.0))
@@ -156,20 +156,19 @@ def parse_year(release_date: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def crawl_spotify_genre_eras(sp: SpotifyPublicClient, target_per_cell: int = 22) -> dict[str, dict]:
-    """Sample studio albums across 20 global genres × 4 eras with zero user artist seeds."""
+def crawl_spotify_global_cult(sp: SpotifyPublicClient, target_per_cell: int = 24) -> dict[str, dict]:
+    """Sample geo-neutral global studio albums across 28 genres × 4 eras (zero personal seeds)."""
     albums: dict[str, dict] = {}
     album_ids_to_hydrate: dict[str, str] = {}
     cur_year = datetime.date.today().year
 
-    console.print(f"[cyan]Step 1/2: Sampling Spotify global genres ({len(GLOBAL_GENRES)} genres × {len(ERAS)} eras)...[/cyan]")
+    console.print(f"[cyan]Sampling geo-neutral global cult catalog ({len(GLOBAL_GENRES)} genres × {len(ERAS)} eras, market=US)...[/cyan]")
     for g_idx, genre in enumerate(GLOBAL_GENRES, 1):
-        for era_lbl, y0, y1 in ERAS:
+        for _, y0, y1 in ERAS:
             q = f'genre:"{genre}" year:{y0}-{y1}'
             found_cell = 0
-            # Sample at two offsets (0 and 50) to capture both classics and deeper cuts
-            for offset in (0, 50):
-                res = sp.get("search", {"q": q, "type": "track", "limit": 50, "offset": offset})
+            for offset in (0, 50, 100):
+                res = sp.get("search", {"q": q, "type": "track", "market": "US", "limit": 50, "offset": offset})
                 items = (res.get("tracks") or {}).get("items") or []
                 if not items:
                     break
@@ -198,7 +197,6 @@ def crawl_spotify_genre_eras(sp: SpotifyPublicClient, target_per_cell: int = 22)
                         continue
                     key = f"{anorm}::{alnorm}"
                     if key in albums:
-                        # Merge genre tags if discovered across multiple genre queries
                         existing_g = set(x.strip() for x in albums[key]["genres"].split(",") if x.strip())
                         existing_g.add(genre)
                         albums[key]["genres"] = ", ".join(sorted(existing_g))
@@ -231,16 +229,16 @@ def crawl_spotify_genre_eras(sp: SpotifyPublicClient, target_per_cell: int = 22)
                         break
                 if found_cell >= target_per_cell:
                     break
-                time.sleep(0.06)
-        if g_idx % 5 == 0 or g_idx == len(GLOBAL_GENRES):
-            console.print(f"  genre {g_idx:>2d}/{len(GLOBAL_GENRES)} ({genre:<15s}) | unique albums so far: {len(albums):,}")
+                time.sleep(0.05)
+        if g_idx % 7 == 0 or g_idx == len(GLOBAL_GENRES):
+            console.print(f"  genre {g_idx:>2d}/{len(GLOBAL_GENRES)} ({genre:<16s}) | unique albums: {len(albums):,}")
 
-    # Batch-hydrate album popularity & record label (20 albums per call -> ~75 calls total!)
+    # Batch-hydrate real album popularity & indie record label (20 albums per call)
     all_ids = list(album_ids_to_hydrate.keys())
-    console.print(f"[cyan]  Hydrating labels & album popularity for {len(all_ids):,} Spotify albums...[/cyan]")
+    console.print(f"[cyan]Hydrating labels & album popularity for {len(all_ids):,} albums...[/cyan]")
     for i in range(0, len(all_ids), 20):
         batch = all_ids[i : i + 20]
-        res = sp.get("albums", {"ids": ",".join(batch)})
+        res = sp.get("albums", {"ids": ",".join(batch), "market": "US"})
         for full in (res.get("albums") or []):
             if not full or not full.get("id"):
                 continue
@@ -254,94 +252,18 @@ def crawl_spotify_genre_eras(sp: SpotifyPublicClient, target_per_cell: int = 22)
     return albums
 
 
-def crawl_deezer_global_genres(existing: dict[str, dict], artists_per_genre: int = 25) -> dict[str, dict]:
-    """Second independent source: Deezer global editorial genre artists -> studio albums."""
-    console.print(f"[cyan]Step 2/2: Sampling Deezer global genre catalogs ({len(DEEZER_GENRE_IDS)} genres)...[/cyan]")
-    cur_year = datetime.date.today().year
-    added = 0
-
-    with httpx.Client(timeout=18.0, headers={"User-Agent": USER_AGENT}) as client:
-        for gid, gname in DEEZER_GENRE_IDS:
-            try:
-                r = client.get(f"https://api.deezer.com/genre/{gid}/artists")
-                if r.status_code != 200:
-                    continue
-                artists = (r.json().get("data") or [])[:artists_per_genre]
-            except Exception:
-                continue
-
-            for art in artists:
-                aid = art.get("id")
-                aname = art.get("name") or ""
-                if not aid or not aname:
-                    continue
-                try:
-                    ar = client.get(f"https://api.deezer.com/artist/{aid}/albums", params={"limit": 12})
-                    if ar.status_code != 200:
-                        continue
-                    albs = ar.json().get("data") or []
-                except Exception:
-                    continue
-
-                picked_for_artist = 0
-                for alb in albs:
-                    if alb.get("record_type") != "album":
-                        continue
-                    title = alb.get("title") or ""
-                    if not title or NOISE_TITLE_RE.search(title):
-                        continue
-                    yr = parse_year(alb.get("release_date"))
-                    if not yr or yr < 1985 or yr > cur_year:
-                        continue
-                    anorm = norm_text(aname)
-                    alnorm = core_album_norm(title)
-                    if not anorm or not alnorm:
-                        continue
-                    key = f"{anorm}::{alnorm}"
-                    if key in existing:
-                        continue
-                    existing[key] = {
-                        "canonical_album_key": key,
-                        "spotify_album_id": "",
-                        "artist": aname,
-                        "album": title,
-                        "artist_norm": anorm,
-                        "album_norm": alnorm,
-                        "release_date": alb.get("release_date") or "",
-                        "release_year": yr,
-                        "popularity": 0,
-                        "label": "",
-                        "tracks": 0,
-                        "genres": gname,
-                        "cover_url": alb.get("cover_big") or alb.get("cover_medium") or "",
-                        "spotify_url": "",
-                        "graph_score": 0.0,
-                        "discovery_sources": f"out_of_bubble:deezer_genre:{gname}",
-                    }
-                    added += 1
-                    picked_for_artist += 1
-                    if picked_for_artist >= 2:
-                        break
-                time.sleep(0.06)
-
-    console.print(f"  Added [bold]{added:,}[/bold] extra studio albums from Deezer global genres.")
-    return existing
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Crawl graph-independent Out-of-Bubble global studio album pool")
-    parser.add_argument("--per-cell", type=int, default=20, help="Target albums per (genre, era) cell on Spotify")
-    parser.add_argument("--deezer-artists", type=int, default=25, help="Artists per Deezer global genre")
+    parser = argparse.ArgumentParser(description="Crawl geo-neutral Out-of-Bubble global cult studio album pool")
+    parser.add_argument("--per-cell", type=int, default=24, help="Target albums per (genre, era) cell")
     args = parser.parse_args()
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     sp = SpotifyPublicClient()
-    albums = crawl_spotify_genre_eras(sp, target_per_cell=args.per_cell)
-    albums = crawl_deezer_global_genres(albums, artists_per_genre=args.deezer_artists)
+    albums = crawl_spotify_global_cult(sp, target_per_cell=args.per_cell)
 
     rows = list(albums.values())
     pq.write_table(pa.Table.from_pylist(rows), OUT_PATH, compression="zstd")
-    console.print(f"[green]✓[/green] Saved [bold]{len(rows):,}[/bold] graph-independent Out-of-Bubble studio albums -> {OUT_PATH}")
+    console.print(f"[green]✓[/green] Saved [bold]{len(rows):,}[/bold] geo-neutral Out-of-Bubble studio albums -> {OUT_PATH}")
 
 
 if __name__ == "__main__":

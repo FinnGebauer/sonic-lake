@@ -6,6 +6,7 @@ import SceneLab from "./components/SceneLab.jsx";
 
 export default function App() {
   const [tab, setTab] = useState("crate");
+  const [galaxyFocusArtist, setGalaxyFocusArtist] = useState(null);
   const [health, setHealth] = useState(null);
   const [queue, setQueue] = useState({ queued: [], staged_musicdb: [] });
   const [showQueue, setShowQueue] = useState(false);
@@ -177,8 +178,26 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-4">
         {tab === "crate" && <CrateDigger onPlay={playAlbum} onTriage={triageAlbum} />}
-        {tab === "universe" && <SonicUniverse onPlay={playAlbum} onTriage={triageAlbum} nowPlaying={nowPlaying} isPlaying={isPlaying} />}
-        {tab === "scene" && <SceneLab onPlay={playAlbum} />}
+        {tab === "universe" && (
+          <SonicUniverse
+            onPlay={playAlbum}
+            onTriage={triageAlbum}
+            nowPlaying={nowPlaying}
+            isPlaying={isPlaying}
+            focusArtist={galaxyFocusArtist}
+            onFocused={() => setGalaxyFocusArtist(null)}
+          />
+        )}
+        {tab === "scene" && (
+          <SceneLab
+            onPlay={playAlbum}
+            onTriage={triageAlbum}
+            onOpenInGalaxy={artistName => {
+              setGalaxyFocusArtist(artistName);
+              setTab("universe");
+            }}
+          />
+        )}
       </main>
 
       {/* Queued Crate Slide-over */}

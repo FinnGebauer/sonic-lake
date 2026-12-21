@@ -92,8 +92,8 @@ class PushCrateReq(BaseModel):
 
 
 class ForgottenPlaylistReq(BaseModel):
-    mode: Literal["rotating", "top", "deep_cut"] = "rotating"
-    album_count: int = 5
+    mode: Literal["top", "rotating", "deep_cut"] = "top"
+    album_count: int = 10
     full_albums: bool = True
     tracks_per_album: int | None = None
     clap_sequence: bool = True
@@ -787,7 +787,7 @@ def api_forgotten_playlist(req: ForgottenPlaylistReq) -> dict:
     try:
         return refresh_forgotten_playlist.run_forgotten_playlist(
             mode=req.mode,
-            album_count=max(2, min(12, req.album_count)),
+            album_count=max(2, min(15, req.album_count)),
             full_albums=req.full_albums,
             tracks_per_album=req.tracks_per_album,
             clap_sequence=req.clap_sequence,

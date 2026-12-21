@@ -213,7 +213,7 @@ export default function SceneLab({ onPlay }) {
   const [artistQuery, setArtistQuery] = useState("Foxing");
   const [graph, setGraph] = useState(null);
   const [activeOnly, setActiveOnly] = useState(true);
-  const [forgMode, setForgMode] = useState("rotating");
+  const [forgMode, setForgMode] = useState("top");
   const [clapFlow, setClapFlow] = useState(true);
   const [forgBusy, setForgBusy] = useState(false);
   const [forgMsg, setForgMsg] = useState("");
@@ -229,14 +229,14 @@ export default function SceneLab({ onPlay }) {
 
   async function refreshForgottenSpotify() {
     setForgBusy(true);
-    setForgMsg("Curating 5 full albums & CLAP album flow...");
+    setForgMsg("Curating 10 full albums & CLAP album flow...");
     try {
       const res = await fetch("/api/spotify/forgotten-playlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: forgMode,
-          album_count: 5,
+          album_count: 10,
           full_albums: true,
           clap_sequence: clapFlow,
           update_in_place: true,
@@ -347,9 +347,9 @@ export default function SceneLab({ onPlay }) {
                   onChange={e => setForgMode(e.target.value)}
                   className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-200"
                 >
-                  <option value="rotating">Fresh Rotation (5 full albums)</option>
-                  <option value="top">All-Time Top (5 full albums)</option>
-                  <option value="deep_cut">4y+ Deep Cuts (5 full albums)</option>
+                  <option value="top">Top Ranked (10 full albums)</option>
+                  <option value="rotating">Weighted Shuffle (10 full albums)</option>
+                  <option value="deep_cut">4y+ Deep Cuts (10 full albums)</option>
                 </select>
                 <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
                   <input type="checkbox" checked={clapFlow} onChange={e => setClapFlow(e.target.checked)} className="accent-indigo-500" />

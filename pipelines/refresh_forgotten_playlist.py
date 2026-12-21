@@ -278,8 +278,8 @@ def sequence_by_clap(albums: list[dict], clap_lookup: dict) -> list[dict]:
 
 
 def run_forgotten_playlist(
-    mode: str = "rotating",
-    album_count: int = 5,
+    mode: str = "top",
+    album_count: int = 10,
     full_albums: bool = True,
     tracks_per_album: int | None = None,
     clap_sequence: bool = True,
@@ -467,8 +467,8 @@ def run_forgotten_playlist(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Create or refresh Sonic Lake's Full-Album Forgotten Obsessions Spotify playlist")
-    parser.add_argument("--mode", choices=["rotating", "top", "deep_cut"], default="rotating")
-    parser.add_argument("--albums", type=int, default=5, help="Number of full forgotten albums (default: 5)")
+    parser.add_argument("--mode", choices=["top", "rotating", "deep_cut"], default="top")
+    parser.add_argument("--albums", type=int, default=10, help="Number of full forgotten albums (default: 10)")
     parser.add_argument("--highlights-tracks", type=int, default=None, help="If set, push N tracks/album instead of full albums")
     parser.add_argument("--no-clap-sequence", action="store_true", help="Disable 512-D CLAP album-to-album flow ordering")
     parser.add_argument("--new-playlist", action="store_true", help="Create a brand-new playlist instead of updating in place")

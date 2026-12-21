@@ -54,6 +54,21 @@ def init_state_store(
                 created_at TEXT NOT NULL
             )
         """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS app_kv (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS forgotten_playlist_history (
+                batch_id TEXT NOT NULL,
+                canonical_album_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (batch_id, canonical_album_key)
+            )
+        """)
 
         existing = con.execute("SELECT COUNT(*) FROM user_triage").fetchone()[0]
         if existing == 0 and duckdb_path and duckdb_path.exists():
@@ -194,3 +209,80 @@ def log_playlist_run(
             """,
             (run_id, playlist_name, spotify_url, album_count, _now_iso()),
         )
+
+
+def get_kv(key: str, default: str | None = None, db_path: Path = STATE_DB_PATH) -> str | None:
+    if not db_path.exists():
+        return default
+    with _connect(db_path) as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS app_kv (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        row = con.execute("SELECT v FROM app_kv WHERE k = ?", (key,)).fetchone()
+        return row["v"] if row else default
+
+
+def set_kv(key: str, value: str, db_path: Path = STATE_DB_PATH) -> None:
+    with _connect(db_path) as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS app_kv (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        con.execute(
+            "INSERT OR REPLACE INTO app_kv (k, v, updated_at) VALUES (?, ?, ?)",
+            (key, value, _now_iso()),
+        )
+
+
+def get_recent_forgotten_keys(last_n_batches: int = 2, db_path: Path = STATE_DB_PATH) -> set[str]:
+    if not db_path.exists():
+        return set()
+    with _connect(db_path) as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS forgotten_playlist_history (
+                batch_id TEXT NOT NULL,
+                canonical_album_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (batch_id, canonical_album_key)
+            )
+        """)
+        batches = [
+            r["batch_id"]
+            for r in con.execute(
+                "SELECT DISTINCT batch_id FROM forgotten_playlist_history ORDER BY created_at DESC LIMIT ?",
+                (int(last_n_batches),),
+            ).fetchall()
+        ]
+        if not batches:
+            return set()
+        ph = ",".join("?" for _ in batches)
+        rows = con.execute(
+            f"SELECT DISTINCT canonical_album_key FROM forgotten_playlist_history WHERE batch_id IN ({ph})",
+            batches,
+        ).fetchall()
+        return {r["canonical_album_key"] for r in rows}
+
+
+def record_forgotten_batch(batch_id: str, album_keys: Iterable[str], db_path: Path = STATE_DB_PATH) -> None:
+    now = _now_iso()
+    with _connect(db_path) as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS forgotten_playlist_history (
+                batch_id TEXT NOT NULL,
+                canonical_album_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (batch_id, canonical_album_key)
+            )
+        """)
+        for k in album_keys:
+            con.execute(
+                "INSERT OR IGNORE INTO forgotten_playlist_history (batch_id, canonical_album_key, created_at) VALUES (?, ?, ?)",
+                (batch_id, k, now),
+            )

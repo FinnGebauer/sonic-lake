@@ -21,6 +21,8 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Year-by-year scrubber with golden taste-drift centroid comet trail, magenta live-concert year orbit rings, and pulsing concentric light-waves radiating from the currently playing album star.
 - [x] **Active / Touring Only Filter on Live Concert Wishlist** *(v0.7)*
   - Enriched top 120 never-seen-live artists via MetaBrainz/ListenBrainz `life-span` metadata (`pipelines/enrich_artist_lifespan.py`), automatically filtering disbanded bands and deceased artists behind the `Touring Only` toggle.
+- [x] **Auto-Rotating "Forgotten Obsessions" Spotify Playlist + CLAP DJ-Flow Sequencing** *(v0.8)*
+  - Picks your own historically most-played tracks from `stg_listens_deduped` across Forgotten Obsessions (`35+ plays`, `2y+ untouched`), sequences them smoothly through 512-D CLAP space, and updates a pinned private Spotify playlist in place (`pipelines/refresh_forgotten_playlist.py`, `make forgotten-playlist`, and 1-click UI bar in `SceneLab.jsx`).
 
 ---
 

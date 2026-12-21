@@ -178,7 +178,7 @@ export default function App() {
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-4">
         {tab === "crate" && <CrateDigger onPlay={playAlbum} onTriage={triageAlbum} />}
         {tab === "universe" && <SonicUniverse onPlay={playAlbum} onTriage={triageAlbum} nowPlaying={nowPlaying} isPlaying={isPlaying} />}
-        {tab === "scene" && <SceneLab />}
+        {tab === "scene" && <SceneLab onPlay={playAlbum} />}
       </main>
 
       {/* Queued Crate Slide-over */}

@@ -90,6 +90,16 @@ class PushCrateReq(BaseModel):
     dry_run: bool = False
 
 
+class ForgottenPlaylistReq(BaseModel):
+    mode: Literal["rotating", "top", "deep_cut"] = "rotating"
+    album_count: int = 20
+    tracks_per_album: int = 2
+    clap_sequence: bool = True
+    update_in_place: bool = True
+    playlist_name: str = "Sonic Lake — Forgotten Obsessions"
+    dry_run: bool = False
+
+
 # -------------------- Endpoints --------------------
 
 @app.get("/api/health")
@@ -586,12 +596,16 @@ def api_listening_lab() -> dict:
             "key": r[0], "artist": r[1], "album": r[2], "plays": r[3],
             "tracks": r[4], "active_months": r[5], "last_played": str(r[6])[:10],
             "in_musicdb": bool(r[7]), "musicdb_year": r[8],
+            "deezer_album_id": r[9], "cover_url": r[10],
         }
         for r in con.execute("""
-            select canonical_album_key, artist, album, total_plays, unique_tracks_played,
-                   active_months, last_played_at, in_musicdb, musicdb_year
-            from main_gold.mart_forgotten_obsessions
-            limit 30
+            select f.canonical_album_key, f.artist, f.album, f.total_plays, f.unique_tracks_played,
+                   f.active_months, f.last_played_at, f.in_musicdb, f.musicdb_year,
+                   p.deezer_album_id, coalesce(p.cover_big, p.cover_medium) as cover_url
+            from main_gold.mart_forgotten_obsessions f
+            left join main_silver.stg_album_previews p on f.canonical_album_key = p.canonical_album_key
+            order by f.total_plays desc
+            limit 40
         """).fetchall()
     ]
     lifespan_map: dict[str, tuple[bool, str, str]] = {}
@@ -631,7 +645,16 @@ def api_listening_lab() -> dict:
         """).fetchall()
     ]
     con.close()
-    return {"drift": drift, "forgotten": forgotten, "live_wishlist": wishlist, "archetypes": archetypes}
+    return {
+        "drift": drift,
+        "forgotten": forgotten,
+        "forgotten_playlist": {
+            "url": state_store.get_kv("forgotten_playlist_url"),
+            "updated_at": state_store.get_kv("forgotten_playlist_updated_at"),
+        },
+        "live_wishlist": wishlist,
+        "archetypes": archetypes,
+    }
 
 
 @app.post("/api/triage")
@@ -739,6 +762,28 @@ def api_push_crate(req: PushCrateReq) -> dict:
 
     state_store.log_playlist_run(pl["id"], req.playlist_name, sp_url, len(q))
     return {"dry_run": False, "tracks": chosen, "spotify_url": sp_url, "album_count": len(q)}
+
+
+@app.post("/api/spotify/forgotten-playlist")
+def api_forgotten_playlist(req: ForgottenPlaylistReq) -> dict:
+    """Create or refresh Sonic Lake's auto-rotating Forgotten Obsessions Spotify playlist (CLAP-sequenced)."""
+    pipelines_dir = str(ROOT / "pipelines")
+    if pipelines_dir not in sys.path:
+        sys.path.insert(0, pipelines_dir)
+    import refresh_forgotten_playlist  # noqa: E402
+
+    try:
+        return refresh_forgotten_playlist.run_forgotten_playlist(
+            mode=req.mode,
+            album_count=max(5, min(40, req.album_count)),
+            tracks_per_album=max(1, min(3, req.tracks_per_album)),
+            clap_sequence=req.clap_sequence,
+            update_in_place=req.update_in_place,
+            playlist_name=req.playlist_name,
+            dry_run=req.dry_run,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
 
 
 @app.post("/api/shutdown")

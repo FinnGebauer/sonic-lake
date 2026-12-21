@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { GitBranch, Search } from "lucide-react";
+import { GitBranch, Search, Play, RefreshCw, ExternalLink } from "lucide-react";
 
 function ForceGraphCanvas({ graph, onSelectArtist }) {
   const cvRef = useRef(null);
@@ -208,16 +208,53 @@ function ForceGraphCanvas({ graph, onSelectArtist }) {
   );
 }
 
-export default function SceneLab() {
+export default function SceneLab({ onPlay }) {
   const [lab, setLab] = useState(null);
   const [artistQuery, setArtistQuery] = useState("Foxing");
   const [graph, setGraph] = useState(null);
   const [activeOnly, setActiveOnly] = useState(true);
+  const [forgMode, setForgMode] = useState("rotating");
+  const [clapFlow, setClapFlow] = useState(true);
+  const [forgBusy, setForgBusy] = useState(false);
+  const [forgMsg, setForgMsg] = useState("");
+  const [forgUrl, setForgUrl] = useState(null);
 
   useEffect(() => {
-    fetch("/api/listening-lab").then(r => r.json()).then(setLab);
+    fetch("/api/listening-lab").then(r => r.json()).then(d => {
+      setLab(d);
+      if (d?.forgotten_playlist?.url) setForgUrl(d.forgotten_playlist.url);
+    });
     loadGraph("Foxing");
   }, []);
+
+  async function refreshForgottenSpotify() {
+    setForgBusy(true);
+    setForgMsg("Curating personal top tracks & CLAP flow...");
+    try {
+      const res = await fetch("/api/spotify/forgotten-playlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: forgMode,
+          album_count: 20,
+          tracks_per_album: 2,
+          clap_sequence: clapFlow,
+          update_in_place: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setForgMsg(data.detail || "Spotify refresh failed");
+      } else {
+        setForgUrl(data.spotify_url);
+        setForgMsg(`${data.updated_existing ? "Refreshed" : "Created"} ${data.track_count} tracks across ${data.album_count} albums!`);
+      }
+    } catch (_) {
+      setForgMsg("Network error refreshing Spotify playlist");
+    } finally {
+      setForgBusy(false);
+    }
+  }
 
   async function loadGraph(name) {
     setArtistQuery(name);
@@ -297,15 +334,67 @@ export default function SceneLab() {
           </div>
 
           <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5">
-            <h3 className="text-sm font-semibold">Forgotten Obsessions (35+ plays, 2y+ untouched)</h3>
-            <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">Forgotten Obsessions</h3>
+              <span className="text-[10px] font-mono text-slate-400">35+ plays · 2y+ untouched</span>
+            </div>
+
+            {/* Auto-Rotating Spotify Playlist Bar */}
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <select
+                  value={forgMode}
+                  onChange={e => setForgMode(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-200"
+                >
+                  <option value="rotating">Fresh Rotation (20 alb)</option>
+                  <option value="top">All-Time Top (20 alb)</option>
+                  <option value="deep_cut">4y+ Deep Cuts (20 alb)</option>
+                </select>
+                <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
+                  <input type="checkbox" checked={clapFlow} onChange={e => setClapFlow(e.target.checked)} className="accent-indigo-500" />
+                  CLAP Flow
+                </label>
+                <button
+                  onClick={refreshForgottenSpotify}
+                  disabled={forgBusy}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-medium"
+                >
+                  <RefreshCw className={`w-3 h-3 ${forgBusy ? "animate-spin" : ""}`} />
+                  {forgUrl ? "Refresh Spotify" : "Push to Spotify"}
+                </button>
+              </div>
+              {(forgMsg || forgUrl) && (
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-slate-300 truncate">{forgMsg || (lab.forgotten_playlist?.updated_at ? `Last synced ${lab.forgotten_playlist.updated_at}` : "Pinned playlist ready")}</span>
+                  {forgUrl && (
+                    <a href={forgUrl} target="_blank" rel="noreferrer" className="text-emerald-300 hover:text-emerald-200 font-mono flex items-center gap-0.5 shrink-0">
+                      Open <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1 text-xs">
               {lab.forgotten.map(f => (
                 <div key={f.key} className="p-2 rounded bg-slate-900/70 border border-slate-800 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="font-medium truncate">{f.artist} — {f.album}</div>
                     <div className="text-[11px] font-mono text-slate-400">Last spun {f.last_played} · {f.active_months} mos</div>
                   </div>
-                  <span className="font-mono text-amber-400 shrink-0">{f.plays}p</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {f.deezer_album_id && onPlay && (
+                      <button
+                        onClick={() => onPlay(f)}
+                        className="p-1 rounded bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white"
+                        title="Play 30s Preview"
+                      >
+                        <Play className="w-3 h-3" />
+                      </button>
+                    )}
+                    <span className="font-mono text-amber-400">{f.plays}p</span>
+                  </div>
                 </div>
               ))}
             </div>

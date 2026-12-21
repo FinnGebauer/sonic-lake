@@ -3,6 +3,7 @@ import { Play, Sparkles, Plus, Check, X, ExternalLink, Search } from "lucide-rea
 
 export default function CrateDigger({ onPlay, onTriage }) {
   const [era, setEra] = useState("backlog");
+  const [pool, setPool] = useState("all"); // 'all' | 'out_of_bubble' | 'scene_graph'
   const [brandNew, setBrandNew] = useState(true);
   const [maxPop, setMaxPop] = useState(60);
   const [items, setItems] = useState([]);
@@ -19,6 +20,7 @@ export default function CrateDigger({ onPlay, onTriage }) {
     try {
       const qs = new URLSearchParams({
         era,
+        pool,
         brand_new_artists: String(brandNew),
         top: "24",
       });
@@ -47,7 +49,7 @@ export default function CrateDigger({ onPlay, onTriage }) {
     }
   }
 
-  useEffect(() => { loadRecs(); }, [era, brandNew, maxPop]);
+  useEffect(() => { loadRecs(); }, [era, pool, brandNew, maxPop]);
 
   async function handleAction(item, status) {
     await onTriage(item.canonical_album_key, status, item.artist, item.album);
@@ -123,6 +125,28 @@ export default function CrateDigger({ onPlay, onTriage }) {
             ))}
           </div>
           <div className="flex flex-wrap items-center gap-4">
+            <div className="flex items-center gap-1">
+              <span className="text-slate-400 mr-0.5">Pool:</span>
+              {[
+                ["all", "All"],
+                ["out_of_bubble", "Out-of-Bubble"],
+                ["scene_graph", "Scene Graph"],
+              ].map(([k, lbl]) => (
+                <button
+                  key={k}
+                  onClick={() => setPool(k)}
+                  className={`px-2 py-1 rounded border transition ${
+                    pool === k
+                      ? k === "out_of_bubble"
+                        ? "bg-purple-600 border-purple-400 text-white"
+                        : "bg-slate-700 border-slate-500 text-white"
+                      : "bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700"
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
             <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
               <input type="checkbox" checked={brandNew} onChange={e => setBrandNew(e.target.checked)} className="accent-indigo-500" />
               0-play brand-new artists only
@@ -159,8 +183,13 @@ export default function CrateDigger({ onPlay, onTriage }) {
                       <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 shrink-0">{scoreBadge}</span>
                     </div>
                     <div className="text-xs text-slate-300 truncate">{it.album}</div>
-                    <div className="text-[11px] font-mono text-slate-400 mt-1">
-                      {it.release_year || it.year || ""} {it.popularity != null ? `· pop ${it.popularity}` : ""} {it.label ? `· ${it.label}` : ""}
+                    <div className="text-[11px] font-mono text-slate-400 mt-1 flex flex-wrap items-center gap-1.5">
+                      <span>{it.release_year || it.year || ""} {it.popularity != null ? `· pop ${it.popularity}` : ""} {it.label ? `· ${it.label}` : ""}</span>
+                      {it.candidate_pool === "out_of_bubble" && (
+                        <span className="px-1.5 py-0 rounded bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[10px]">
+                          Out-of-Bubble
+                        </span>
+                      )}
                     </div>
                     {it.why && <div className="text-[11px] text-indigo-300/90 mt-1 line-clamp-2">{it.why}</div>}
                   </div>

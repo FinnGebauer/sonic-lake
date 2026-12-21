@@ -140,6 +140,7 @@ def api_health() -> dict:
 def api_recommendations(
     era: str = Query("all"),
     brand_new_artists: bool = Query(True),
+    pool: str = Query("all"),
     max_pop: int | None = Query(None),
     seed: str | None = Query(None),
     top: int = Query(24, ge=1, le=60),
@@ -158,6 +159,7 @@ def api_recommendations(
         top_k=top + 25,
         max_per_artist=1,
         seed_query=seed,
+        pool=pool,
     )
     # Attach deezer_album_id for instant on-demand 30s audio preview re-signing
     dz_map = {

@@ -15,8 +15,14 @@ ingest-lb-inc:
 crawl:
 	uv run python pipelines/crawl_scene_graph.py
 
+crawl-out-of-bubble:
+	uv run python pipelines/crawl_out_of_bubble.py
+
 previews:
 	uv run python pipelines/enrich_previews.py
+
+test:
+	uv run pytest tests/test_core.py -v
 
 dbt:
 	cd dbt && uv run dbt seed --profiles-dir . && uv run dbt run --profiles-dir . && uv run dbt test --profiles-dir .

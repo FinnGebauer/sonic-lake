@@ -1,0 +1,18 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Install base dependencies + pytest
+        run: uv sync --no-dev && uv pip install pytest
+      - name: Run core normalization, state store, and ranker tests
+        run: uv run pytest tests/test_core.py -v

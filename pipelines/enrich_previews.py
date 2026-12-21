@@ -154,6 +154,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=2500, help="Max albums to enrich in this run")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent HTTP workers")
     parser.add_argument("--unheard-only", action="store_true", help="Prioritize strictly unheard external catalog albums")
+    parser.add_argument("--out-of-bubble", action="store_true", help="Prioritize strictly Out-of-Bubble global catalog albums")
     args = parser.parse_args()
 
     BRONZE_DIR.mkdir(parents=True, exist_ok=True)
@@ -166,7 +167,7 @@ def main() -> None:
     targets: list[tuple[str, str, str]] = []
     seen_keys: set[str] = set()
 
-    if not args.unheard_only:
+    if not args.unheard_only and not args.out_of_bubble:
         for r in con.execute("""
             select canonical_album_key, artist, album
             from main_gold.mart_album_engagement
@@ -177,7 +178,17 @@ def main() -> None:
                 seen_keys.add(r[0])
                 targets.append((r[0], r[1], r[2]))
 
-    if args.unheard_only:
+    if args.out_of_bubble:
+        for r in con.execute("""
+            select canonical_album_key, artist, album
+            from main_gold.mart_unheard_candidates
+            where is_unheard_album and candidate_pool = 'out_of_bubble'
+            order by is_brand_new_artist desc, release_year desc
+        """).fetchall():
+            if r[0] not in seen_keys:
+                seen_keys.add(r[0])
+                targets.append((r[0], r[1], r[2]))
+    elif args.unheard_only:
         for r in con.execute("""
             select canonical_album_key, artist, album
             from main_gold.mart_unheard_candidates

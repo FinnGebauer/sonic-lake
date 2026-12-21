@@ -44,18 +44,23 @@ CLAP_PATH = ML_DIR / "tower_a_clap.parquet"
 PPR_PATH = ML_DIR / "tower_b_ppr.parquet"
 I2V_PATH = ML_DIR / "tower_c_item2vec.parquet"
 MODEL_ID = "laion/clap-htsat-unfused"
+# Calibrated strictly on 2023–2024 temporal validation split (train <= 2022) in ml/eval.py --calibrate
 DEFAULT_TOWER_WEIGHTS: list[tuple[str, float]] = [
-    ("clap_score", 0.30),
-    ("ppr_score", 0.40),
-    ("tag_score", 0.15),
-    ("i2v_score", 0.15),
+    ("clap_score", 0.25),
+    ("ppr_score", 0.35),
+    ("tag_score", 0.20),
+    ("i2v_score", 0.20),
 ]
-# Brand-new artist mode: Session Item2Vec is naturally silent (0 plays), so shift weight
-# toward album-level CLAP 512-D audio + genre/tag profile while keeping Scene Graph PPR balanced.
+# Brand-new artist mode (calibrated on 2023–2024 Cold-Start Val split; Session Item2Vec is naturally silent)
 COLD_START_TOWER_WEIGHTS: list[tuple[str, float]] = [
-    ("clap_score", 0.45),
+    ("clap_score", 0.35),
+    ("tag_score", 0.55),
+    ("ppr_score", 0.10),
+]
+# Graph-independent ("Out-of-Bubble") mode: pure neural audio + tags, zero artist-graph bias!
+OUT_OF_BUBBLE_WEIGHTS: list[tuple[str, float]] = [
+    ("clap_score", 0.70),
     ("tag_score", 0.30),
-    ("ppr_score", 0.25),
 ]
 
 
@@ -321,6 +326,7 @@ def recommend_unheard(
     top_k: int = 15,
     max_per_artist: int = 1,
     seed_query: str | None = None,
+    pool: str = "all",
 ) -> list[dict]:
     """Run Multi-Tower Reciprocal Rank Fusion + Rocchio Negative Feedback + MMR over unheard albums."""
     favs = load_favorite_profiles(con, towers)
@@ -344,6 +350,10 @@ def recommend_unheard(
     where = ["is_unheard_album"]
     if brand_new_artists:
         where.append("is_brand_new_artist")
+    if pool == "out_of_bubble":
+        where.append("candidate_pool = 'out_of_bubble'")
+    elif pool == "scene_graph":
+        where.append("candidate_pool in ('scene_graph', 'both')")
     if era and era != "all":
         if era == "backlog":
             where.append("release_year <= 2017")
@@ -358,7 +368,8 @@ def recommend_unheard(
     cands = con.execute(f"""
         select
             canonical_album_key, artist_norm, artist, album, release_year, era_bucket,
-            popularity, label, genres, discovery_sources, spotify_url, has_previews, best_cover_url
+            popularity, label, genres, discovery_sources, spotify_url, has_previews, best_cover_url,
+            candidate_pool
         from main_gold.mart_unheard_candidates
         where {' and '.join(where)}
     """).fetchall()
@@ -381,9 +392,17 @@ def recommend_unheard(
             "spotify_url": row[10],
             "has_previews": bool(row[11]),
             "cover_url": row[12],
+            "candidate_pool": row[13],
         }
         for row in cands
     ]
+
+    if pool == "out_of_bubble":
+        weights = OUT_OF_BUBBLE_WEIGHTS
+    elif brand_new_artists:
+        weights = COLD_START_TOWER_WEIGHTS
+    else:
+        weights = DEFAULT_TOWER_WEIGHTS
 
     scored = score_candidates(
         cand_dicts,
@@ -393,7 +412,7 @@ def recommend_unheard(
         dismissed_prov=dismissed_prov,
         seed_clap_vec=seed_clap_vec,
         seed_label=seed_label,
-        tower_weights=COLD_START_TOWER_WEIGHTS if brand_new_artists else DEFAULT_TOWER_WEIGHTS,
+        tower_weights=weights,
     )
     return mmr_select(scored, towers["clap"], top_k=top_k, max_per_artist=max_per_artist)
 

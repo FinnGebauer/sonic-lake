@@ -1,8 +1,10 @@
--- Gold Mart: Guaranteed-unheard external album universe (3k–5k studio albums)
+-- Gold Mart: Guaranteed-unheard external album universe combining:
+--   1. `raw_catalog_albums.parquet`   (pool_src = 'scene_graph')
+--   2. `raw_unbiased_catalog.parquet` (pool_src = 'out_of_bubble' — zero personal artist seeds!)
 -- Re-normalizes raw catalog text through the shared dbt normalization macros and
 -- excludes heard albums by BOTH canonical_album_key and spotify_album_id.
 
-with catalog as (
+with scene_cat as (
     select
         spotify_album_id,
         artist,
@@ -18,8 +20,36 @@ with catalog as (
         cover_url,
         spotify_url,
         graph_score,
-        discovery_sources
+        discovery_sources,
+        'scene_graph' as pool_src
     from read_parquet('../data/bronze/raw_catalog_albums.parquet')
+),
+
+unbiased_cat as (
+    select
+        spotify_album_id,
+        artist,
+        album,
+        {{ norm_text('artist') }} as artist_norm,
+        {{ core_album_norm('album') }} as album_norm,
+        release_date,
+        release_year,
+        popularity,
+        label,
+        tracks,
+        genres,
+        cover_url,
+        spotify_url,
+        graph_score,
+        discovery_sources,
+        'out_of_bubble' as pool_src
+    from read_parquet('../data/bronze/raw_unbiased_catalog.parquet')
+),
+
+catalog as (
+    select * from scene_cat
+    union all
+    select * from unbiased_cat
 ),
 
 keyed_cat as (
@@ -30,10 +60,29 @@ keyed_cat as (
     where artist_norm != '' and album_norm != ''
 ),
 
+pool_flags as (
+    select
+        canonical_album_key,
+        case
+            when bool_or(pool_src = 'scene_graph') and bool_or(pool_src = 'out_of_bubble') then 'both'
+            when bool_or(pool_src = 'out_of_bubble') then 'out_of_bubble'
+            else 'scene_graph'
+        end as candidate_pool,
+        string_agg(distinct nullif(trim(genres), ''), ', ') as merged_genres
+    from keyed_cat
+    group by canonical_album_key
+),
+
 dedup_cat as (
     select
         *,
-        row_number() over (partition by canonical_album_key order by graph_score desc, popularity desc) as rn
+        row_number() over (
+            partition by canonical_album_key
+            order by
+                (case when spotify_album_id is not null and spotify_album_id != '' then 1 else 0 end) desc,
+                graph_score desc,
+                popularity desc
+        ) as rn
     from keyed_cat
 ),
 
@@ -84,11 +133,12 @@ select
     c.popularity,
     c.label,
     c.tracks,
-    c.genres,
+    coalesce(nullif(pf.merged_genres, ''), c.genres) as genres,
     c.cover_url,
     c.spotify_url,
     round(c.graph_score, 2) as graph_score,
     c.discovery_sources,
+    pf.candidate_pool,
     greatest(coalesce(ha.total_plays, 0), coalesce(hs.sp_total_plays, 0)) as user_album_plays,
     (coalesce(ha.in_musicdb, false) or coalesce(hs.sp_in_musicdb, false)) as in_musicdb,
     coalesce(art.artist_12y_plays, 0) as user_artist_12y_plays,
@@ -107,6 +157,7 @@ select
     p.track_3_title,
     p.track_3_preview
 from dedup_cat c
+join pool_flags pf on c.canonical_album_key = pf.canonical_album_key
 left join heard_albums ha on c.canonical_album_key = ha.canonical_album_key
 left join heard_spotify_ids hs on c.spotify_album_id = hs.spotify_album_id
 left join heard_artists art on c.artist_norm = art.artist_norm

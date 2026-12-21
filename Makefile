@@ -40,7 +40,7 @@ recommend:
 	uv run python ml/ranker.py recommend --era backlog --brand-new-artists --top 15
 
 forgotten-playlist:
-	uv run python pipelines/refresh_forgotten_playlist.py --sync --mode rotating --albums 20 --tracks 2
+	uv run python pipelines/refresh_forgotten_playlist.py --smart-sunday --mode rotating --albums 5
 
 export-static:
 	uv run python pipelines/export_static.py

@@ -92,7 +92,7 @@ export default function App() {
       const res = await fetch("/api/spotify/push-crate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ playlist_name: playlistName, tracks_per_album: 2 }),
+        body: JSON.stringify({ playlist_name: playlistName, full_albums: true }),
       });
       const data = await res.json();
       if (!res.ok) {

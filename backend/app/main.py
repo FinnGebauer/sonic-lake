@@ -86,16 +86,19 @@ class VibeReq(BaseModel):
 
 class PushCrateReq(BaseModel):
     playlist_name: str = "Sonic Lake Discovery Crate"
+    full_albums: bool = True
     tracks_per_album: int = 2
     dry_run: bool = False
 
 
 class ForgottenPlaylistReq(BaseModel):
     mode: Literal["rotating", "top", "deep_cut"] = "rotating"
-    album_count: int = 20
-    tracks_per_album: int = 2
+    album_count: int = 5
+    full_albums: bool = True
+    tracks_per_album: int | None = None
     clap_sequence: bool = True
     update_in_place: bool = True
+    smart_skip_unchanged: bool = False
     playlist_name: str = "Sonic Lake — Forgotten Obsessions"
     dry_run: bool = False
 
@@ -737,13 +740,20 @@ def api_push_crate(req: PushCrateReq) -> dict:
         alb = sp.get(f"albums/{item['spotify_id']}") if item.get("spotify_id") else sp.find_album(item["artist"], item.get("year") or 0, album_hint=item["album"])
         if not alb or "id" not in alb:
             continue
-        tids = [t["id"] for t in alb.get("tracks", {}).get("items", []) if t.get("id")]
-        full = sp.get("tracks?ids=" + ",".join(tids[:50])).get("tracks", []) if tids else []
-        full = [t for t in full if t]
-        full.sort(key=lambda t: t.get("popularity", 0), reverse=True)
-        for t in full[: req.tracks_per_album]:
-            uris.append(t["uri"])
-            chosen.append(f"{item['artist']} — {t['name']}")
+        t_items = alb.get("tracks", {}).get("items", [])
+        if req.full_albums:
+            for t in t_items:
+                if t.get("uri"):
+                    uris.append(t["uri"])
+                    chosen.append(f"{item['artist']} — {t['name']}")
+        else:
+            tids = [t["id"] for t in t_items if t.get("id")]
+            full = sp.get("tracks?ids=" + ",".join(tids[:50])).get("tracks", []) if tids else []
+            full = [t for t in full if t]
+            full.sort(key=lambda t: t.get("popularity", 0), reverse=True)
+            for t in full[: req.tracks_per_album]:
+                uris.append(t["uri"])
+                chosen.append(f"{item['artist']} — {t['name']}")
 
     if req.dry_run or not uris:
         return {"dry_run": True, "tracks": chosen, "spotify_url": None}
@@ -775,10 +785,12 @@ def api_forgotten_playlist(req: ForgottenPlaylistReq) -> dict:
     try:
         return refresh_forgotten_playlist.run_forgotten_playlist(
             mode=req.mode,
-            album_count=max(5, min(40, req.album_count)),
-            tracks_per_album=max(1, min(3, req.tracks_per_album)),
+            album_count=max(2, min(12, req.album_count)),
+            full_albums=req.full_albums,
+            tracks_per_album=req.tracks_per_album,
             clap_sequence=req.clap_sequence,
             update_in_place=req.update_in_place,
+            smart_skip_unchanged=req.smart_skip_unchanged,
             playlist_name=req.playlist_name,
             dry_run=req.dry_run,
         )

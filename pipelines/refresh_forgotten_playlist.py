@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Auto-Rotating "Forgotten Obsessions" Spotify Playlist Builder.
+"""Auto-Rotating Full-Album "Forgotten Obsessions" Spotify Playlist Builder.
 
-Pulls albums you used to obsess over (`mart_forgotten_obsessions`: 35+ plays across 3+ tracks,
-untouched for 2+ years), selects YOUR own historically most-played tracks on each album from
-`stg_listens_deduped`, sequences them smoothly through 512-D CLAP neural audio space (DJ flow),
-and creates or updates a pinned private Spotify playlist in place.
+Built for album listeners:
+  - Pulls albums you once obsessed over (`mart_forgotten_obsessions`: 35+ plays across 3+ tracks,
+    untouched for 2+ years) and pushes **ENTIRE ALBUMS in original tracklist order** (default: 5 full albums).
+  - Sequences the albums smoothly through 512-D CLAP neural audio space so album-to-album transitions feel natural.
+  - Updates ONE pinned private Spotify playlist (`Sonic Lake — Forgotten Obsessions`) in place.
+  - Smart Sunday mode (`--smart-sunday`):
+      1. Syncs latest ListenBrainz listens + rebuilds dbt marts.
+      2. Checks if you listened to ANY album currently in the playlist (or had any new listens).
+      3. If NO changes (you didn't listen to any of the current albums yet), leaves Spotify 100% untouched!
+      4. If you rediscovered k of the 5 albums, graduates those k albums out and replaces ONLY those k slots
+         with fresh Forgotten Obsessions (keeping the ones you haven't spun yet waiting for you!).
 
 Usage:
   uv run python pipelines/refresh_forgotten_playlist.py --dry-run
-  uv run python pipelines/refresh_forgotten_playlist.py --mode rotating --albums 20 --tracks 2
-  uv run python pipelines/refresh_forgotten_playlist.py --sync   # incremental LB sync + dbt first!
+  uv run python pipelines/refresh_forgotten_playlist.py --mode rotating --albums 5
+  uv run python pipelines/refresh_forgotten_playlist.py --smart-sunday   # scheduled Sunday run
 """
 
 from __future__ import annotations
@@ -24,7 +31,6 @@ import random
 import subprocess
 import sys
 import time
-import urllib.parse
 from pathlib import Path
 
 import duckdb
@@ -55,7 +61,6 @@ class SpotifyUserAPI:
     def __init__(self) -> None:
         self.client = httpx.Client(timeout=20.0)
         self._user_token: str | None = None
-        self._app_token: str | None = None
         self._load_creds()
 
     def _load_creds(self) -> None:
@@ -64,7 +69,6 @@ class SpotifyUserAPI:
         tok_env = os.environ.get("SPOTIFY_TOKEN_PATH")
         self.token_path = Path(tok_env) if tok_env else (Path.home() / ".gemini/config/skills/musicdb/scripts/spotify_token.json")
 
-        # Optional local helper bridge if .env doesn't duplicate Spotify client creds
         if not (self.cid and self.csec):
             helper_dir = Path(os.environ.get("MUSICDB_SCRIPTS_DIR", str(Path.home() / ".gemini/config/skills/musicdb/scripts")))
             if (helper_dir / "musicdb.py").exists():
@@ -126,7 +130,7 @@ class SpotifyUserAPI:
         raise RuntimeError(f"Spotify {method} /{path} HTTP {r.status_code}: {r.text[:240]}")
 
     def find_album_tracks(self, artist: str, album: str, spotify_album_id: str | None = None) -> list[dict]:
-        """Return album tracks (`id`, `uri`, `name`, `popularity`) via direct ID or Spotify search."""
+        """Return ALL album tracks in original disc/tracklist order (`id`, `uri`, `name`)."""
         alb_id = spotify_album_id
         if not alb_id:
             q = f'album:"{album}" artist:"{artist}"'
@@ -140,24 +144,19 @@ class SpotifyUserAPI:
         if not alb_id:
             return []
 
-        alb = self.req("GET", f"albums/{alb_id}")
-        raw_tracks = (alb.get("tracks") or {}).get("items") or []
-        tids = [t["id"] for t in raw_tracks if t.get("id")][:50]
-        if not tids:
-            return []
-        full = self.req("GET", "tracks", params={"ids": ",".join(tids)}).get("tracks") or []
-        return [t for t in full if t and t.get("uri")]
+        tracks: list[dict] = []
+        offset = 0
+        while True:
+            page = self.req("GET", f"albums/{alb_id}/tracks", params={"limit": 50, "offset": offset})
+            items = page.get("items") or []
+            tracks.extend(t for t in items if t and t.get("uri"))
+            if not page.get("next") or len(items) < 50 or len(tracks) >= 100:
+                break
+            offset += 50
+        return tracks
 
 
-def select_forgotten_albums(
-    con: duckdb.DuckDBPyConnection,
-    mode: str = "rotating",
-    album_count: int = 20,
-    avoid_keys: set[str] | None = None,
-    seed: int | None = None,
-) -> list[dict]:
-    """Select forgotten obsession albums (max 1 per artist) according to curation mode."""
-    avoid_keys = avoid_keys or set()
+def load_forgotten_pool(con: duckdb.DuckDBPyConnection, mode: str = "rotating") -> list[dict]:
     extra_where = "and f.days_since_last_play >= 1460" if mode == "deep_cut" else ""
     rows = con.execute(f"""
         select
@@ -177,32 +176,11 @@ def select_forgotten_albums(
         left join main_silver.dim_canonical_albums d on f.canonical_album_key = d.canonical_album_key
         where 1 = 1 {extra_where}
         order by f.total_plays desc
-        limit 300
+        limit 400
     """).fetchall()
 
-    # Fetch Finn's personal top tracks per candidate album from 12-year listens
-    cand_keys = [r[0] for r in rows]
-    top_tracks_map: dict[str, list[tuple[str, int]]] = {}
-    if cand_keys:
-        ph = ",".join("?" for _ in cand_keys)
-        trows = con.execute(
-            f"""
-            select canonical_album_key, track, count(*) as plays
-            from main_silver.stg_listens_deduped
-            where canonical_album_key in ({ph})
-            group by canonical_album_key, track
-            order by canonical_album_key, plays desc
-            """,
-            cand_keys,
-        ).fetchall()
-        for ck, trk, cnt in trows:
-            lst = top_tracks_map.setdefault(ck, [])
-            if len(lst) < 5:
-                lst.append((trk, int(cnt)))
-
-    pool = []
-    for r in rows:
-        pool.append({
+    return [
+        {
             "canonical_album_key": r[0],
             "artist_norm": r[1] or norm_text(r[2]),
             "artist": r[2],
@@ -215,14 +193,28 @@ def select_forgotten_albums(
             "in_musicdb": bool(r[9]),
             "musicdb_year": r[10],
             "spotify_album_id": r[11],
-            "personal_top_tracks": top_tracks_map.get(r[0], []),
-        })
+        }
+        for r in rows
+    ]
+
+
+def select_forgotten_albums(
+    pool: list[dict],
+    mode: str = "rotating",
+    album_count: int = 5,
+    avoid_keys: set[str] | None = None,
+    avoid_artists: set[str] | None = None,
+    seed: int | None = None,
+) -> list[dict]:
+    """Select forgotten obsession albums (max 1 per artist) according to curation mode."""
+    avoid_keys = avoid_keys or set()
+    avoid_artists = set(avoid_artists or set())
 
     if mode == "top":
         selected = []
-        seen_art = set()
+        seen_art = set(avoid_artists)
         for item in pool:
-            if item["artist_norm"] in seen_art:
+            if item["canonical_album_key"] in avoid_keys or item["artist_norm"] in seen_art:
                 continue
             seen_art.add(item["artist_norm"])
             selected.append(item)
@@ -230,15 +222,17 @@ def select_forgotten_albums(
                 break
         return selected
 
-    # Weighted random rotation (avoids last 2 refresh batches when enough candidates remain)
     rng = random.Random(seed)
-    fresh = [x for x in pool if x["canonical_album_key"] not in avoid_keys]
+    fresh = [
+        x for x in pool
+        if x["canonical_album_key"] not in avoid_keys and x["artist_norm"] not in avoid_artists
+    ]
     if len(fresh) < album_count * 2:
-        fresh = pool
+        fresh = [x for x in pool if x["artist_norm"] not in avoid_artists]
 
     remaining = list(fresh)
     selected = []
-    seen_art = set()
+    seen_art = set(avoid_artists)
     while remaining and len(selected) < album_count:
         weights = [math.log1p(x["total_plays"]) ** 1.4 for x in remaining]
         pick = rng.choices(remaining, weights=weights, k=1)[0]
@@ -251,13 +245,12 @@ def select_forgotten_albums(
 
 
 def sequence_by_clap(albums: list[dict], clap_lookup: dict) -> list[dict]:
-    """Order albums smoothly through 512-D CLAP space (greedy cosine nearest-neighbor DJ flow)."""
+    """Order full albums smoothly through 512-D CLAP space (greedy cosine nearest-neighbor)."""
     embedded = [a for a in albums if a["canonical_album_key"] in clap_lookup]
     unembedded = [a for a in albums if a["canonical_album_key"] not in clap_lookup]
     if len(embedded) <= 2:
         return albums
 
-    # Start from the album closest to the batch centroid for a smooth warm opener
     mat = np.array([clap_lookup[a["canonical_album_key"]]["vec"] for a in embedded], dtype=np.float32)
     centroid = mat.mean(axis=0)
     centroid /= max(float(np.linalg.norm(centroid)), 1e-8)
@@ -284,115 +277,143 @@ def sequence_by_clap(albums: list[dict], clap_lookup: dict) -> list[dict]:
     return ordered + unembedded
 
 
-def pick_spotify_tracks_for_album(
-    sp_tracks: list[dict],
-    personal_top_tracks: list[tuple[str, int]],
-    tracks_per_album: int = 2,
-) -> list[dict]:
-    """Match Finn's personal top-played tracks on Spotify first, falling back to album popularity."""
-    if not sp_tracks:
-        return []
-    by_norm = {norm_text(t["name"]): t for t in sp_tracks}
-    chosen: list[dict] = []
-    seen_ids: set[str] = set()
-
-    for trk_name, plays in personal_top_tracks:
-        tn = norm_text(trk_name)
-        hit = by_norm.get(tn)
-        if not hit and tn:
-            for kn, t in by_norm.items():
-                if tn in kn or kn in tn:
-                    hit = t
-                    break
-        if hit and hit["id"] not in seen_ids:
-            seen_ids.add(hit["id"])
-            chosen.append({**hit, "personal_plays": plays})
-            if len(chosen) >= tracks_per_album:
-                return chosen
-
-    for t in sorted(sp_tracks, key=lambda x: int(x.get("popularity") or 0), reverse=True):
-        if t["id"] not in seen_ids:
-            seen_ids.add(t["id"])
-            chosen.append({**t, "personal_plays": None})
-            if len(chosen) >= tracks_per_album:
-                break
-    return chosen
-
-
 def run_forgotten_playlist(
     mode: str = "rotating",
-    album_count: int = 20,
-    tracks_per_album: int = 2,
+    album_count: int = 5,
+    full_albums: bool = True,
+    tracks_per_album: int | None = None,
     clap_sequence: bool = True,
     update_in_place: bool = True,
+    smart_skip_unchanged: bool = False,
     playlist_name: str = DEFAULT_PLAYLIST_NAME,
     dry_run: bool = False,
 ) -> dict:
-    """Core entry point shared by CLI and FastAPI `POST /api/spotify/forgotten-playlist`."""
+    """Core entry point shared by CLI, Sunday schedule, and FastAPI."""
     state_store.init_state_store(duckdb_path=DB_PATH)
-    avoid = state_store.get_recent_forgotten_keys(last_n_batches=2) if mode == "rotating" else set()
-
     con = duckdb.connect(str(DB_PATH), read_only=True)
-    albums = select_forgotten_albums(con, mode=mode, album_count=album_count, avoid_keys=avoid)
+
+    max_listened_at = int(
+        con.execute("select coalesce(max(listened_at), 0) from main_silver.stg_listens_deduped").fetchone()[0] or 0
+    )
+    last_listened_at = int(state_store.get_kv("forgotten_playlist_last_listened_at") or 0)
+    existing_id = state_store.get_kv("forgotten_playlist_id") if update_in_place else None
+    existing_url = state_store.get_kv("forgotten_playlist_url") if update_in_place else None
+    active_keys_raw = state_store.get_kv("forgotten_playlist_active_keys")
+    active_keys: list[str] = json.loads(active_keys_raw) if active_keys_raw else []
+
+    pool = load_forgotten_pool(con, mode=mode)
+    pool_by_key = {a["canonical_album_key"]: a for a in pool}
+
+    # Smart Sunday check: if no new listens at all OR none of the currently active albums were spun,
+    # leave the Spotify playlist untouched! If some were spun, graduate ONLY those and top back up.
+    kept_albums: list[dict] = []
+    graduated_keys: list[str] = []
+    if smart_skip_unchanged and existing_id and active_keys:
+        if max_listened_at <= last_listened_at:
+            con.close()
+            return {
+                "skipped": True,
+                "reason": "No new ListenBrainz listens since last refresh — Spotify playlist left untouched.",
+                "spotify_url": existing_url,
+                "active_albums": len(active_keys),
+            }
+        # Check which active albums received any listen after `last_listened_at`
+        ph = ",".join("?" for _ in active_keys)
+        played_since = {
+            r[0]
+            for r in con.execute(
+                f"""
+                select distinct canonical_album_key
+                from main_silver.stg_listens_deduped
+                where canonical_album_key in ({ph})
+                  and listened_at > ?
+                """,
+                [*active_keys, last_listened_at],
+            ).fetchall()
+        }
+        for k in active_keys:
+            if k in played_since or k not in pool_by_key:
+                graduated_keys.append(k)
+            else:
+                kept_albums.append(pool_by_key[k])
+
+        if not graduated_keys and len(kept_albums) >= album_count:
+            con.close()
+            return {
+                "skipped": True,
+                "reason": "None of the current Forgotten Obsessions albums were listened to yet — keeping playlist as-is.",
+                "spotify_url": existing_url,
+                "active_albums": len(kept_albums),
+            }
+
     con.close()
 
-    if not albums:
+    if not pool:
         raise RuntimeError("No forgotten obsessions found in mart_forgotten_obsessions.")
+
+    avoid_keys = (state_store.get_recent_forgotten_keys(last_n_batches=3) if mode == "rotating" else set()) | {
+        a["canonical_album_key"] for a in kept_albums
+    } | set(graduated_keys)
+    avoid_artists = {a["artist_norm"] for a in kept_albums}
+    needed = max(0, album_count - len(kept_albums))
+    new_picks = select_forgotten_albums(
+        pool,
+        mode=mode,
+        album_count=needed,
+        avoid_keys=avoid_keys,
+        avoid_artists=avoid_artists,
+    ) if needed > 0 else []
+    albums = kept_albums + new_picks
 
     if clap_sequence:
         towers = ranker.load_towers()
         albums = sequence_by_clap(albums, towers["clap"])
 
     if dry_run:
-        preview_tracks = []
-        for a in albums:
-            top_t = [t[0] for t in a["personal_top_tracks"][:tracks_per_album]]
-            preview_tracks.append({
-                "artist": a["artist"],
-                "album": a["album"],
-                "plays": a["total_plays"],
-                "last_played": a["last_played"],
-                "tracks": top_t,
-            })
         return {
             "dry_run": True,
+            "skipped": False,
             "mode": mode,
+            "full_albums": full_albums,
             "clap_sequenced": clap_sequence,
             "album_count": len(albums),
-            "albums": preview_tracks,
-            "spotify_url": state_store.get_kv("forgotten_playlist_url"),
+            "graduated": graduated_keys,
+            "albums": [
+                {
+                    "artist": a["artist"],
+                    "album": a["album"],
+                    "plays": a["total_plays"],
+                    "last_played": a["last_played"],
+                    "kept": a["canonical_album_key"] in {x["canonical_album_key"] for x in kept_albums},
+                }
+                for a in albums
+            ],
+            "spotify_url": existing_url,
         }
 
     sp = SpotifyUserAPI()
     uris: list[str] = []
-    chosen_tracks: list[str] = []
     resolved_albums: list[dict] = []
+    album_summaries: list[str] = []
 
     for a in albums:
         sp_tracks = sp.find_album_tracks(a["artist"], a["album"], a.get("spotify_album_id"))
-        picks = pick_spotify_tracks_for_album(sp_tracks, a["personal_top_tracks"], tracks_per_album=tracks_per_album)
-        if not picks:
+        if not sp_tracks:
             continue
+        picks = sp_tracks if full_albums else sp_tracks[: (tracks_per_album or 2)]
         resolved_albums.append(a)
-        for p in picks:
-            uris.append(p["uri"])
-            psuffix = f" ({p['personal_plays']}p)" if p.get("personal_plays") else ""
-            chosen_tracks.append(f"{a['artist']} — {p['name']}{psuffix}")
+        album_summaries.append(f"{a['artist']} — {a['album']} ({len(picks)} tracks)")
+        for t in picks:
+            uris.append(t["uri"])
 
     if not uris:
         raise RuntimeError("Could not resolve any Spotify track URIs for selected forgotten albums.")
 
     today = datetime.date.today().isoformat()
-    desc = (
-        f"Auto-curated by Sonic Lake ({today}) · {len(resolved_albums)} forgotten obsessions "
-        f"(35+ plays, 2y+ untouched) · mode={mode}" + (" · CLAP DJ-flow" if clap_sequence else "")
-    )
-
-    existing_id = state_store.get_kv("forgotten_playlist_id") if update_in_place else None
-    existing_url = state_store.get_kv("forgotten_playlist_url") if update_in_place else None
+    names_preview = " · ".join(f"{a['artist']} ({a['album']})" for a in resolved_albums[:5])
+    desc = f"Sonic Lake Forgotten Obsessions ({today}) — {len(resolved_albums)} full albums: {names_preview}"[:295]
 
     if existing_id:
-        # Replace tracks in place so Finn can keep one pinned rotating Spotify playlist!
         sp.req("PUT", f"playlists/{existing_id}/tracks", payload={"uris": uris[:100]})
         for i in range(100, len(uris), 100):
             sp.req("POST", f"playlists/{existing_id}/tracks", payload={"uris": uris[i : i + 100]})
@@ -419,61 +440,82 @@ def run_forgotten_playlist(
             state_store.set_kv("forgotten_playlist_url", sp_url)
         updated_existing = False
 
+    active_out_keys = [a["canonical_album_key"] for a in resolved_albums]
     state_store.set_kv("forgotten_playlist_updated_at", today)
+    state_store.set_kv("forgotten_playlist_last_listened_at", str(max_listened_at))
+    state_store.set_kv("forgotten_playlist_active_keys", json.dumps(active_out_keys))
+
     batch_id = f"{today}_{int(time.time())}"
-    state_store.record_forgotten_batch(batch_id, [a["canonical_album_key"] for a in resolved_albums])
+    state_store.record_forgotten_batch(batch_id, active_out_keys)
     state_store.log_playlist_run(f"forgotten_{batch_id}", playlist_name, sp_url, len(resolved_albums))
 
     return {
         "dry_run": False,
+        "skipped": False,
         "updated_existing": updated_existing,
         "mode": mode,
+        "full_albums": full_albums,
         "clap_sequenced": clap_sequence,
         "album_count": len(resolved_albums),
         "track_count": len(uris),
-        "tracks": chosen_tracks,
+        "graduated_count": len(graduated_keys),
+        "albums": album_summaries,
         "spotify_url": sp_url,
         "updated_at": today,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Create or refresh Sonic Lake's auto-rotating Forgotten Obsessions Spotify playlist")
+    parser = argparse.ArgumentParser(description="Create or refresh Sonic Lake's Full-Album Forgotten Obsessions Spotify playlist")
     parser.add_argument("--mode", choices=["rotating", "top", "deep_cut"], default="rotating")
-    parser.add_argument("--albums", type=int, default=20, help="Number of forgotten albums (default: 20)")
-    parser.add_argument("--tracks", type=int, default=2, help="Personal top tracks per album (default: 2)")
-    parser.add_argument("--no-clap-sequence", action="store_true", help="Disable 512-D CLAP DJ-flow sequencing")
+    parser.add_argument("--albums", type=int, default=5, help="Number of full forgotten albums (default: 5)")
+    parser.add_argument("--highlights-tracks", type=int, default=None, help="If set, push N tracks/album instead of full albums")
+    parser.add_argument("--no-clap-sequence", action="store_true", help="Disable 512-D CLAP album-to-album flow ordering")
     parser.add_argument("--new-playlist", action="store_true", help="Create a brand-new playlist instead of updating in place")
     parser.add_argument("--name", default=DEFAULT_PLAYLIST_NAME)
     parser.add_argument("--sync", action="store_true", help="Run incremental ListenBrainz sync + dbt rebuild first")
-    parser.add_argument("--dry-run", action="store_true", help="Preview selected albums & personal top tracks without calling Spotify")
+    parser.add_argument("--smart-sunday", action="store_true", help="Sync + leave playlist untouched if none of the current albums were listened to")
+    parser.add_argument("--dry-run", action="store_true", help="Preview selected full albums without calling Spotify")
     args = parser.parse_args()
 
-    if args.sync:
+    if args.sync or args.smart_sunday:
         console.print("[cyan]Syncing latest ListenBrainz listens + rebuilding dbt marts...[/cyan]")
         subprocess.run([sys.executable, str(ROOT / "pipelines" / "ingest_listenbrainz.py"), "--user", "Yndi_", "--incremental"], check=True)
-        subprocess.run(["dbt", "run", "--profiles-dir", "."], cwd=str(ROOT / "dbt"), check=True)
+        dbt_bin = Path(sys.executable).parent / "dbt"
+        subprocess.run([str(dbt_bin if dbt_bin.exists() else "dbt"), "run", "--profiles-dir", "."], cwd=str(ROOT / "dbt"), check=True)
 
     res = run_forgotten_playlist(
         mode=args.mode,
         album_count=args.albums,
-        tracks_per_album=args.tracks,
+        full_albums=args.highlights_tracks is None,
+        tracks_per_album=args.highlights_tracks,
         clap_sequence=not args.no_clap_sequence,
         update_in_place=not args.new_playlist,
+        smart_skip_unchanged=args.smart_sunday,
         playlist_name=args.name,
         dry_run=args.dry_run,
     )
 
+    if res.get("skipped"):
+        console.print(f"[yellow]⏭ Skipped:[/yellow] {res['reason']}")
+        if res.get("spotify_url"):
+            console.print(f"  Current playlist: {res['spotify_url']}")
+        return
+
     if res["dry_run"]:
-        tbl = Table(title=f"Dry Run: Forgotten Obsessions ({res['mode']}, CLAP-flow={res['clap_sequenced']})")
-        for col in ["#", "Plays", "Last Spun", "Artist — Album", "Your Top Tracks"]:
+        tbl = Table(title=f"Dry Run: {res['album_count']} Full Forgotten Obsession Albums (CLAP-flow={res['clap_sequenced']})")
+        for col in ["#", "Plays", "Last Spun", "Artist — Album", "Status"]:
             tbl.add_column(col)
         for i, a in enumerate(res["albums"], 1):
-            tbl.add_row(str(i), str(a["plays"]), a["last_played"], f"{a['artist']} — {a['album']}", ", ".join(a["tracks"]))
+            tbl.add_row(str(i), str(a["plays"]), a["last_played"], f"{a['artist']} — {a['album']}", "Kept" if a["kept"] else "Fresh pick")
         console.print(tbl)
     else:
         verb = "Refreshed in place" if res["updated_existing"] else "Created"
-        console.print(f"[green]✓[/green] {verb} [bold]{res['track_count']}[/bold] tracks across [bold]{res['album_count']}[/bold] forgotten obsessions!")
+        console.print(
+            f"[green]✓[/green] {verb} [bold]{res['album_count']} full albums[/bold] ([bold]{res['track_count']}[/bold] tracks)!"
+        )
+        for line in res["albums"]:
+            console.print(f"  • {line}")
         console.print(f"  Spotify URL: [link={res['spotify_url']}]{res['spotify_url']}[/link]")
 
 

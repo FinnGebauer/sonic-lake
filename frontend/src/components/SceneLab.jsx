@@ -229,15 +229,15 @@ export default function SceneLab({ onPlay }) {
 
   async function refreshForgottenSpotify() {
     setForgBusy(true);
-    setForgMsg("Curating personal top tracks & CLAP flow...");
+    setForgMsg("Curating 5 full albums & CLAP album flow...");
     try {
       const res = await fetch("/api/spotify/forgotten-playlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: forgMode,
-          album_count: 20,
-          tracks_per_album: 2,
+          album_count: 5,
+          full_albums: true,
           clap_sequence: clapFlow,
           update_in_place: true,
         }),
@@ -247,7 +247,7 @@ export default function SceneLab({ onPlay }) {
         setForgMsg(data.detail || "Spotify refresh failed");
       } else {
         setForgUrl(data.spotify_url);
-        setForgMsg(`${data.updated_existing ? "Refreshed" : "Created"} ${data.track_count} tracks across ${data.album_count} albums!`);
+        setForgMsg(`${data.updated_existing ? "Refreshed" : "Created"} ${data.album_count} full albums (${data.track_count} tracks)!`);
       }
     } catch (_) {
       setForgMsg("Network error refreshing Spotify playlist");
@@ -347,9 +347,9 @@ export default function SceneLab({ onPlay }) {
                   onChange={e => setForgMode(e.target.value)}
                   className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-200"
                 >
-                  <option value="rotating">Fresh Rotation (20 alb)</option>
-                  <option value="top">All-Time Top (20 alb)</option>
-                  <option value="deep_cut">4y+ Deep Cuts (20 alb)</option>
+                  <option value="rotating">Fresh Rotation (5 full albums)</option>
+                  <option value="top">All-Time Top (5 full albums)</option>
+                  <option value="deep_cut">4y+ Deep Cuts (5 full albums)</option>
                 </select>
                 <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
                   <input type="checkbox" checked={clapFlow} onChange={e => setClapFlow(e.target.checked)} className="accent-indigo-500" />

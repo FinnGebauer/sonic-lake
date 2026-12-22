@@ -20,9 +20,10 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Crawled `772` global albums across 20 genres × 4 eras (`pipelines/crawl_out_of_bubble.py`), 96.5% orthogonal to the Scene Graph (`685` guaranteed unheard, `556` brand-new artists), embedded `527` new Out-of-Bubble albums with CLAP on M1 MPS (`3,344` total stars), added `Pool: All / Out-of-Bubble / Scene Graph` filter in `CrateDigger.jsx`, calibrated Overall & Cold-Start weights on `2023–2024` Val (beating every individual tower on both `2025–2026` untouched test slices!), and added `.github/workflows/ci.yml`.
 
 - [x] **Playable Scenealogy Overhaul + Studio Producer/Engineer Crawler + Clean Global Out-of-Bubble** *(v1.1)*
-  - Crawled `180` release-level MusicBrainz studio producer & engineer credits (`pipelines/crawl_producers.py` — *Joe Reinhart, Jack Shirley, Will Yip, Chris Walla, Vince Ratti, Lewis Johns, Kenny Gilmore* + discography expansion) directly into `dim_scene_graph_edges` & Tower B PPR.
-  - Redesigned `SceneLab.jsx` into a 2-column Playable Scenealogy studio with DNA lens toggles (`Studio Producers · Band Members · Indie Labels · 12y Session Flow · Scene Peers`), glowing emerald diamond Unheard Discovery nodes, cyan hexagon Studio Producer hubs, playable right-hand drawer (`▶` 30s preview + `+ Crate` + `Expand Web` + `Warp to Galaxy ↗`).
-  - De-regionalized `pipelines/crawl_out_of_bubble.py` (`market=US` across 28 global cult genres, `900` studio albums, `3,633` total CLAP stars, zero regional Deezer pop charts + podcast/sleep-music spam filter).
+- [x] **Tower E: ListenBrainz "Taste Twins" + RYM Links + Galaxy Stinker Scrubber + Scenealogy "Need to Listen"** *(v1.2)*
+  - Fetched top 25 ListenBrainz `similar-users` for `Yndi_` (`pipelines/crawl_taste_twins.py`, `571` twin album signals -> `data/ml/tower_e_taste_twins.parquet`) and wired **Tower E** straight into `ml/ranker.py`.
+  - Scrubbed `483` stock-music / studying / chillout / sampler stinkers (`Silent Star Music`, `Lachini Media`, `EXMGE Music`, `Ravens Tree`, `pop < 6`) from `mart_unheard_candidates` and `/api/universe` (`3,145` clean galaxy stars).
+  - Added 1-click **`RYM`** release-search links across Crate Digger, Sonic Universe, and Scenealogy, unlocked `+ Crate` for *any* album in Scenealogy (heard or unheard), and added **`Need to Listen`** / **`Discovery Crate`** full-album Spotify presets in the Crate drawer.
 
 ---
 
@@ -41,11 +42,7 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Crawl MusicBrainz release credits for studio producers & engineers (*Jack Shirley, Will Yip, Kurt Ballou, Steve Albini, Matt Bayles*) as high-signal Scene Graph hubs.
 - [ ] **Bandcamp / Underground Label Release Radar**
   - Watch RSS/feed drops from top MusicDB indie labels (*Dog Knights, Iodine, Deathwish, Big Scary Monsters, Run For Cover, Saddle Creek*).
-- [ ] **Tower E: ListenBrainz "Taste Twins" (`similar-users`)**
-  - Once ListenBrainz finishes its weekly similarity computation for `Yndi_`, ingest `similar-users` into DuckDB for pure human-to-human underground collaborative filtering.
-- [ ] **DJ-Style Track Flow Sequencing for Exported Spotify Crates**
-  - Order exported playlist tracks by solving a shortest smooth path in 512-D CLAP space (calm opener → tension build → peak catharsis → cooldown).
-- [ ] **Automated Sunday "Sonic Briefing" (`/schedule`) & Live Tour Alerting**
-  - Weekly incremental ListenBrainz sync → `make dbt` → report unlogged heavy-rotation albums → refresh rotating Spotify discovery playlist + match active Live Wishlist bands against local venues.
+- [ ] **Live Tour Alerting (Touring Wishlist × Copenhagen / Berlin)**
+  - Match active/touring artists from your Live Wishlist + MusicDB Favorites against upcoming concerts in your city.
 - [ ] **CI Workflow (`.github/workflows/ci.yml`) & `make publish` Shortcut**
   - Run `pytest tests/` on push and add a single `make publish` target to refresh `docs/index.html`.

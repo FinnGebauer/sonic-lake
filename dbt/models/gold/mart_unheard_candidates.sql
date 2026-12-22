@@ -58,7 +58,12 @@ keyed_cat as (
         *
     from catalog
     where artist_norm != '' and album_norm != ''
-      and not regexp_matches(lower(album || ' ' || artist), '(podcast|meditation|sleep sounds|white noise|lullaby|calm and stillness|study music)')
+      -- Evict stock/study/chillout/sampler/various-artists spam from catalog & Sonic Universe
+      and not regexp_matches(
+          lower(coalesce(album, '') || ' ' || coalesce(artist, '') || ' ' || coalesce(label, '')),
+          '(podcast|meditation|sleep sounds|white noise|lullaby|calm and stillness|study music|studying music|music for .*studying|relaxing classics|chillout|chill out|new age piano|ballet music academy|trap beats|rap instrumentals|sampler|various artists|różni wykonawcy|background music|spa music|yoga music|silent star music|lachini media|exmge music|ravens tree)'
+      )
+      and not (pool_src = 'out_of_bubble' and coalesce(popularity, 0) < 6)
 ),
 
 pool_flags as (

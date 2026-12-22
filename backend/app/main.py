@@ -357,7 +357,7 @@ def api_universe() -> dict:
         left join main_silver.stg_album_previews p on coalesce(e.canonical_album_key, u.canonical_album_key) = p.canonical_album_key
         where coalesce(e.in_musicdb, false)
            or coalesce(u.is_unheard_album, false)
-           or p.has_previews
+           or (coalesce(e.total_plays, 0) >= 10 and p.has_previews)
     """).fetchall()
 
     # Compute play-weighted 2014–2026 UMAP centroid trajectory ("Taste Drift Comet")

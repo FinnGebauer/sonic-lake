@@ -217,6 +217,15 @@ export default function CrateDigger({ onPlay, onTriage }) {
                     <button onClick={() => handleAction(it, "dismissed")} className="p-1.5 rounded border border-slate-800 text-slate-400 hover:text-rose-400 hover:border-rose-500/50" title="Dismiss">
                       <X className="w-3 h-3" />
                     </button>
+                    <a
+                      href={`https://rateyourmusic.com/search?searchterm=${encodeURIComponent(`${it.artist} ${it.album}`)}&searchtype=l`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-1.5 py-1 rounded border border-slate-800 text-[10px] font-mono text-slate-400 hover:text-sky-300 hover:border-sky-500/50"
+                      title="Look up on RateYourMusic"
+                    >
+                      RYM
+                    </a>
                     {it.spotify_url && (
                       <a href={it.spotify_url} target="_blank" rel="noreferrer" className="p-1.5 rounded border border-slate-800 text-slate-400 hover:text-emerald-400" title="Open on Spotify">
                         <ExternalLink className="w-3 h-3" />

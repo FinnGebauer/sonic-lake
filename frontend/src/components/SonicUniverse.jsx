@@ -863,6 +863,20 @@ export default function SonicUniverse({ onPlay, onTriage, nowPlaying, isPlaying,
                           + Crate
                         </button>
                       )}
+                      {!selected.unheard && (
+                        <button onClick={() => onTriage(selected.key, "queued", selected.artist, selected.album)} className="text-[11px] px-2 py-0.5 rounded border border-slate-700 bg-slate-900 text-slate-300 hover:border-emerald-500/60 hover:text-emerald-300">
+                          + Need to Listen
+                        </button>
+                      )}
+                      <a
+                        href={`https://rateyourmusic.com/search?searchterm=${encodeURIComponent(`${selected.artist} ${selected.album}`)}&searchtype=l`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] font-mono px-2 py-0.5 rounded border border-slate-800 text-slate-400 hover:text-sky-300 hover:border-sky-500/50"
+                        title="Look up on RateYourMusic"
+                      >
+                        RYM
+                      </a>
                     </div>
                   </div>
                 </div>

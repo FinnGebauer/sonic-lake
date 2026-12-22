@@ -221,6 +221,23 @@ export default function App() {
             ))}
           </div>
           <div className="pt-3 border-t border-slate-800 space-y-2">
+            <div className="flex items-center gap-1.5 text-[11px]">
+              <span className="text-slate-400">Target:</span>
+              {["Sonic Lake — Need to Listen", "Sonic Lake Discovery Crate"].map(preset => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setPlaylistName(preset)}
+                  className={`px-2 py-0.5 rounded border transition ${
+                    playlistName === preset
+                      ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
+                      : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-600"
+                  }`}
+                >
+                  {preset.replace("Sonic Lake — ", "").replace("Sonic Lake ", "")}
+                </button>
+              ))}
+            </div>
             <input
               value={playlistName}
               onChange={e => setPlaylistName(e.target.value)}
@@ -232,7 +249,7 @@ export default function App() {
               onClick={pushCrateToSpotify}
               className="w-full flex items-center justify-center gap-1.5 text-xs font-medium py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white transition"
             >
-              <Send className="w-3.5 h-3.5" /> Push Crate to Spotify (2 tracks/album)
+              <Send className="w-3.5 h-3.5" /> Push Full Albums to Spotify
             </button>
             {pushStatus && <p className="text-[11px] text-emerald-300 break-all">{pushStatus}</p>}
           </div>

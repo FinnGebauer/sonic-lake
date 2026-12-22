@@ -328,6 +328,7 @@ export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
   const [graph, setGraph] = useState(null);
   const [selectedNodeNorm, setSelectedNodeNorm] = useState(null);
   const [selectedReason, setSelectedReason] = useState("");
+  const [queuedLocal, setQueuedLocal] = useState(() => new Set());
   const [lenses, setLenses] = useState({
     producer: true,
     member: true,
@@ -564,15 +565,37 @@ export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
                               <Play className="w-3 h-3" />
                             </button>
                           )}
-                          {alb.unheard && onTriage && (
+                          {onTriage && (
                             <button
-                              onClick={() => onTriage(alb.key, "queued", alb.artist, alb.album)}
-                              className="p-1.5 rounded border border-emerald-500/60 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
-                              title="Add to Spotify Crate"
+                              onClick={() => {
+                                const isQ = alb.triage_status === "queued" || queuedLocal.has(alb.key);
+                                onTriage(alb.key, isQ ? "clear" : "queued", alb.artist, alb.album);
+                                setQueuedLocal(prev => {
+                                  const next = new Set(prev);
+                                  if (isQ) next.delete(alb.key);
+                                  else next.add(alb.key);
+                                  return next;
+                                });
+                              }}
+                              className={`p-1.5 rounded border transition ${
+                                alb.triage_status === "queued" || queuedLocal.has(alb.key)
+                                  ? "border-emerald-400 bg-emerald-600/30 text-emerald-200"
+                                  : "border-emerald-500/60 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                              }`}
+                              title="Add to Spotify Crate / Need to Listen"
                             >
                               <Plus className="w-3 h-3" />
                             </button>
                           )}
+                          <a
+                            href={`https://rateyourmusic.com/search?searchterm=${encodeURIComponent(`${alb.artist} ${alb.album}`)}&searchtype=l`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-1.5 py-1 rounded border border-slate-800 text-[10px] font-mono text-slate-400 hover:text-sky-300 hover:border-sky-500/50"
+                            title="Look up on RateYourMusic"
+                          >
+                            RYM
+                          </a>
                         </div>
                       </div>
                     ))}

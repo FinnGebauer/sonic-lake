@@ -43,30 +43,34 @@ ML_DIR = ROOT / "data" / "ml"
 CLAP_PATH = ML_DIR / "tower_a_clap.parquet"
 PPR_PATH = ML_DIR / "tower_b_ppr.parquet"
 I2V_PATH = ML_DIR / "tower_c_item2vec.parquet"
+TWINS_PATH = ML_DIR / "tower_e_taste_twins.parquet"
 MODEL_ID = "laion/clap-htsat-unfused"
 # Calibrated strictly on 2023–2024 temporal validation split (train <= 2022) in ml/eval.py --calibrate
 DEFAULT_TOWER_WEIGHTS: list[tuple[str, float]] = [
     ("clap_score", 0.25),
-    ("ppr_score", 0.35),
-    ("tag_score", 0.20),
-    ("i2v_score", 0.20),
+    ("ppr_score", 0.30),
+    ("tag_score", 0.15),
+    ("i2v_score", 0.15),
+    ("twin_score", 0.15),
 ]
 # Brand-new artist mode (calibrated on 2023–2024 Cold-Start Val split; Session Item2Vec is naturally silent)
 COLD_START_TOWER_WEIGHTS: list[tuple[str, float]] = [
-    ("clap_score", 0.35),
-    ("tag_score", 0.55),
+    ("clap_score", 0.30),
+    ("tag_score", 0.45),
     ("ppr_score", 0.10),
+    ("twin_score", 0.15),
 ]
-# Graph-independent ("Out-of-Bubble") mode: pure neural audio + tags, zero artist-graph bias!
+# Graph-independent ("Out-of-Bubble") mode: pure neural audio + tags + human Taste Twins!
 OUT_OF_BUBBLE_WEIGHTS: list[tuple[str, float]] = [
-    ("clap_score", 0.70),
-    ("tag_score", 0.30),
+    ("clap_score", 0.60),
+    ("tag_score", 0.25),
+    ("twin_score", 0.15),
 ]
 
 
 def load_towers() -> dict:
-    """Load precomputed CLAP (both raw for text-search and mean-centered for audio-to-audio), PPR, and Item2Vec."""
-    data: dict = {"clap": {}, "ppr": {}, "i2v": {}}
+    """Load precomputed CLAP (raw + centered), PPR, Item2Vec, and Tower E ListenBrainz Taste Twins."""
+    data: dict = {"clap": {}, "ppr": {}, "i2v": {}, "twins_album": {}, "twins_artist": {}}
     if CLAP_PATH.exists():
         raw_rows = pq.read_table(CLAP_PATH).to_pylist()
         raw_mat = np.array([r["clap_vec"] for r in raw_rows], dtype=np.float32)
@@ -91,6 +95,22 @@ def load_towers() -> dict:
     if I2V_PATH.exists():
         for r in pq.read_table(I2V_PATH).to_pylist():
             data["i2v"][r["artist_norm"]] = np.array(r["vec"], dtype=np.float32)
+    if TWINS_PATH.exists():
+        for r in pq.read_table(TWINS_PATH).to_pylist():
+            data["twins_album"][r["canonical_album_key"]] = {
+                "score": float(r.get("twin_score") or 0.0),
+                "count": int(r.get("twin_count") or 0),
+                "top_twins": r.get("top_twins") or "",
+            }
+            an = r["artist_norm"]
+            cur = data["twins_artist"].get(an)
+            asc = float(r.get("artist_twin_score") or 0.0)
+            if cur is None or asc > cur["score"]:
+                data["twins_artist"][an] = {
+                    "score": asc,
+                    "count": int(r.get("artist_twin_count") or 0),
+                    "top_twins": r.get("top_twins") or "",
+                }
     return data
 
 
@@ -280,6 +300,18 @@ def score_candidates(
             if gs:
                 tag_score = sum(math.log1p(tag_profile.get(g, 0)) for g in gs) / math.sqrt(len(gs))
 
+        # Tower E: ListenBrainz Taste Twins (human-to-human collaborative filtering)
+        tw_alb = (towers.get("twins_album") or {}).get(key)
+        tw_art = (towers.get("twins_artist") or {}).get(anorm)
+        twin_score = 0.0
+        twin_reason = ""
+        if tw_alb:
+            twin_score = float(tw_alb["score"])
+            twin_reason = f"Taste Twins ({tw_alb['count']}x: {tw_alb['top_twins']})"
+        elif tw_art:
+            twin_score = float(tw_art["score"]) * 0.35
+            twin_reason = f"Artist loved by {tw_art['count']} Taste Twin(s)"
+
         item = dict(c)
         item.update({
             "clap_score": clap_score,
@@ -288,6 +320,8 @@ def score_candidates(
             "ppr_provenance": ppr_prov,
             "i2v_score": i2v_score,
             "tag_score": tag_score,
+            "twin_score": twin_score,
+            "twin_reason": twin_reason,
         })
         items.append(item)
 
@@ -305,6 +339,8 @@ def score_candidates(
     for i, it in enumerate(items):
         it["hybrid_score"] = round(float(rrf_scores[i] / max(max_rrf, 1e-9)), 4)
         reasons = []
+        if it["twin_reason"]:
+            reasons.append(it["twin_reason"])
         if it["clap_score"] is not None and it["closest_fav"]:
             reasons.append(f"CLAP {it['clap_score']*100:.0f}% ≈ {it['closest_fav']}")
         if it["ppr_provenance"]:

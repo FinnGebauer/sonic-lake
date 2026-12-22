@@ -137,9 +137,9 @@ def main() -> None:
   <key>CFBundleIdentifier</key>
   <string>com.finngebauer.sonic-lake</string>
   <key>CFBundleVersion</key>
-  <string>0.4.0</string>
+  <string>1.2.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.0</string>
+  <string>1.2.0</string>
   <key>CFBundleExecutable</key>
   <string>SonicLake</string>
   <key>CFBundleIconFile</key>
@@ -168,12 +168,18 @@ UVICORN="$REPO/.venv/bin/uvicorn"
 PID_FILE="/tmp/sonic_lake.pid"
 LOG_FILE="/tmp/sonic_lake.log"
 
-if ! curl -sf "$URL/api/health" >/dev/null 2>&1; then
+if ! curl -sf --max-time 2 "$URL/api/health" >/dev/null 2>&1; then
+  # Clear any hung/zombie listener on port {PORT} before starting fresh
+  STALE_PIDS=$(lsof -ti :{PORT} 2>/dev/null || true)
+  if [ -n "$STALE_PIDS" ]; then
+    kill -9 $STALE_PIDS 2>/dev/null || true
+    sleep 0.3
+  fi
   cd "$REPO"
   nohup "$UVICORN" app.main:app --app-dir "$REPO/backend" --host 127.0.0.1 --port {PORT} >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
   for _ in $(seq 1 40); do
-    if curl -sf "$URL/api/health" >/dev/null 2>&1; then
+    if curl -sf --max-time 2 "$URL/api/health" >/dev/null 2>&1; then
       break
     fi
     sleep 0.25

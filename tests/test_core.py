@@ -132,3 +132,33 @@ def test_ranker_rocchio_negative_feedback_and_mmr() -> None:
 
     mmr = ranker.mmr_select(penalized, towers["clap"], top_k=3, max_per_artist=1)
     assert len({x["artist_norm"] for x in mmr}) == len(mmr)
+
+
+def test_copenhagen_tour_matcher_avoids_single_word_false_positives() -> None:
+    import crawl_copenhagen_tours as cph
+
+    artists = [
+        {"artist_norm": "nothing", "artist": "Nothing", "plays": 101, "musicdb_albums": 1, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 1, "is_unheard_rec": False},
+        {"artist_norm": "the kvb", "artist": "The KVB", "plays": 21, "musicdb_albums": 0, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 2, "is_unheard_rec": False},
+        {"artist_norm": "hesse kassel", "artist": "Hesse Kassel", "plays": 59, "musicdb_albums": 1, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 1, "is_unheard_rec": False},
+    ]
+    events = [
+        {"venue": "Loppen", "venue_group": "Loppen", "event_date": "2027-04-16", "title": "DO NOTHING", "subtitle": "", "event_url": "https://loppen.dk/1", "ticket_url": "https://loppen.dk/1"},
+        {"venue": "Stengade", "venue_group": "Stengade", "event_date": "2027-01-16", "title": "He Who Saw The Abyss + Nothing Noble", "subtitle": "", "event_url": "https://stengade.dk/1", "ticket_url": "https://stengade.dk/1"},
+        {"venue": "Loppen", "venue_group": "Loppen", "event_date": "2027-03-05", "title": "BLAZE FESTIVAL + THE KVB + WINONA RYDERS", "subtitle": "", "event_url": "https://loppen.dk/2", "ticket_url": "https://loppen.dk/2"},
+        {"venue": "ALICE cph", "venue_group": "ALICE cph", "event_date": "2027-03-02", "title": "Hesse Kassel CL", "subtitle": "", "event_url": "https://alicecph.com/1", "ticket_url": "https://alicecph.com/1"},
+    ]
+    matched = cph.match_events(events, artists)
+    matched_names = [m["matched_artist"] for m in matched]
+    assert "Nothing" not in matched_names
+    assert "The KVB" in matched_names
+    assert "Hesse Kassel" in matched_names
+
+
+def test_label_radar_query_cleaning() -> None:
+    import crawl_label_radar as lr
+
+    assert lr.clean_label_query("Domino Recording Co") == "Domino"
+    assert lr.clean_label_query("Sub Pop Records") == "Sub Pop"
+    assert lr.clean_label_query("Big Scary Monsters") == "Big Scary Monsters"
+    assert lr.clean_label_query("Anti/Epitaph") == "Anti"

@@ -1,4 +1,4 @@
-.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend
+.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours
 
 setup:
 	uv sync --extra ml
@@ -47,6 +47,12 @@ recommend:
 
 forgotten-playlist:
 	uv run python pipelines/refresh_forgotten_playlist.py --smart-sunday --mode top --albums 10
+
+label-radar:
+	uv run python pipelines/crawl_label_radar.py
+
+cph-tours:
+	uv run python pipelines/crawl_copenhagen_tours.py
 
 export-static:
 	uv run python pipelines/export_static.py

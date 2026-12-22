@@ -202,6 +202,13 @@ def api_preview(key: str = Query(...)) -> dict:
         from main_silver.stg_album_previews
         where canonical_album_key = ?
     """, [key]).fetchone()
+    if not row or not row[0]:
+        lr_pq = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
+        if lr_pq.exists():
+            row = con.execute(
+                f"select deezer_album_id, cover_url, cover_url from read_parquet('{lr_pq}') where canonical_album_key = ? limit 1",
+                [key],
+            ).fetchone()
     con.close()
 
     if not row or not row[0]:
@@ -912,6 +919,20 @@ def api_queue() -> dict:
             keys,
         ).fetchall()
     }
+    lr_pq = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
+    if lr_pq.exists():
+        missing_keys = [k for k in keys if k not in meta_map]
+        if missing_keys:
+            mph = ",".join("?" for _ in missing_keys)
+            for r in con.execute(
+                f"""
+                select canonical_album_key, artist, album, spotify_album_id, release_year, cover_url
+                from read_parquet('{lr_pq}')
+                where canonical_album_key in ({mph})
+                """,
+                missing_keys,
+            ).fetchall():
+                meta_map[r[0]] = r
     con.close()
 
     queued, staged = [], []
@@ -1053,6 +1074,223 @@ def api_forgotten_playlist(req: ForgottenPlaylistReq) -> dict:
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
+
+
+@app.get("/api/label-radar")
+def api_label_radar(
+    unheard_only: bool = Query(True),
+    known_artists_only: bool = Query(False),
+    label: str | None = Query(None),
+    limit: int = Query(80, ge=1, le=200),
+) -> dict:
+    """Fresh studio album drops from your favorite indie labels (2026-2027 rolling window)."""
+    lr_pq = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
+    if not lr_pq.exists():
+        return {
+            "count": 0, "total": 0, "unheard_count": 0, "known_artist_count": 0,
+            "labels": [], "updated_at": None, "items": [],
+        }
+    triage = get_triage_map()
+    con = get_con()
+    rows = con.execute(
+        f"""
+        select canonical_album_key, artist, album, watched_label, spotify_label,
+               label_musicdb_count, release_date, release_year, total_tracks, popularity,
+               spotify_album_id, spotify_url, cover_url, deezer_album_id,
+               is_unheard, in_musicdb, album_plays, artist_plays, crawled_at
+        from read_parquet('{lr_pq}')
+        order by release_date desc, artist_plays desc, popularity desc
+        """
+    ).fetchall()
+    con.close()
+
+    label_counts: dict[str, int] = {}
+    updated_at = rows[0][18] if rows else None
+    unheard_total = 0
+    known_art_total = 0
+    items: list[dict] = []
+
+    for r in rows:
+        key = r[0]
+        st = triage.get(key)
+        if st == "dismissed":
+            continue
+        is_unheard = bool(r[14]) and st != "heard"
+        art_plays = int(r[17] or 0)
+        if is_unheard:
+            unheard_total += 1
+            if art_plays > 0:
+                known_art_total += 1
+        wlbl = r[3] or r[4] or ""
+        if (not unheard_only or is_unheard) and (not known_artists_only or art_plays > 0):
+            label_counts[wlbl] = label_counts.get(wlbl, 0) + 1
+        if unheard_only and not is_unheard:
+            continue
+        if known_artists_only and art_plays <= 0:
+            continue
+        if label and wlbl.lower() != label.lower():
+            continue
+        if len(items) < limit:
+            items.append({
+                "canonical_album_key": key,
+                "artist": r[1],
+                "album": r[2],
+                "watched_label": wlbl,
+                "spotify_label": r[4],
+                "label_musicdb_count": int(r[5] or 0),
+                "release_date": r[6],
+                "release_year": int(r[7] or 0),
+                "total_tracks": int(r[8] or 0),
+                "popularity": int(r[9] or 0),
+                "spotify_album_id": r[10],
+                "spotify_url": r[11],
+                "cover_url": r[12],
+                "deezer_album_id": int(r[13]) if r[13] else None,
+                "is_unheard": is_unheard,
+                "in_musicdb": bool(r[15]),
+                "album_plays": int(r[16] or 0),
+                "artist_plays": art_plays,
+                "triage_status": st,
+            })
+
+    labels_sorted = [
+        {"name": k, "count": v}
+        for k, v in sorted(label_counts.items(), key=lambda x: (-x[1], x[0]))
+    ]
+    return {
+        "count": len(items),
+        "total": len(rows),
+        "unheard_count": unheard_total,
+        "known_artist_count": known_art_total,
+        "labels": labels_sorted,
+        "updated_at": updated_at,
+        "items": items,
+    }
+
+
+@app.post("/api/label-radar/refresh")
+def api_label_radar_refresh(lookback_days: int = Query(180, ge=30, le=365)) -> dict:
+    """Re-scan your favorite indie labels for brand-new studio album drops."""
+    pipelines_dir = str(ROOT / "pipelines")
+    if pipelines_dir not in sys.path:
+        sys.path.insert(0, pipelines_dir)
+    import crawl_label_radar  # noqa: E402
+
+    try:
+        rows = crawl_label_radar.crawl_label_radar(lookback_days=lookback_days)
+        return {"ok": True, "count": len(rows), "unheard_count": sum(1 for r in rows if r["is_unheard"])}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Label radar refresh failed: {exc}") from exc
+
+
+@app.get("/api/copenhagen-tours")
+def api_copenhagen_tours(
+    venue: str | None = Query(None),
+    include_all: bool = Query(False),
+) -> dict:
+    """Upcoming Copenhagen indie concerts matched against your wishlist, favorites, and Crate recs."""
+    matches_pq = ROOT / "data" / "bronze" / "raw_copenhagen_matches.parquet"
+    events_pq = ROOT / "data" / "bronze" / "raw_copenhagen_events.parquet"
+    if not matches_pq.exists() and not events_pq.exists():
+        return {
+            "matched_count": 0, "all_count": 0, "wishlist_count": 0,
+            "venues": [], "updated_at": None, "matches": [], "all_events": [],
+        }
+
+    con = get_con()
+    matches: list[dict] = []
+    updated_at = None
+    if matches_pq.exists():
+        mrows = con.execute(
+            f"""
+            select venue, venue_group, event_date, title, subtitle, event_url, ticket_url,
+                   matched_artist, artist_norm, match_tier, priority, plays, seen_live,
+                   times_seen_live, musicdb_albums, musicdb_favs, is_unheard_rec, crawled_at
+            from read_parquet('{matches_pq}')
+            """
+        ).fetchall()
+        if mrows:
+            updated_at = mrows[0][17]
+        for r in mrows:
+            if venue and r[1].lower() != venue.lower() and r[0].lower() != venue.lower():
+                continue
+            matches.append({
+                "venue": r[0],
+                "venue_group": r[1],
+                "event_date": r[2] or "",
+                "title": r[3],
+                "subtitle": r[4] or "",
+                "event_url": r[5],
+                "ticket_url": r[6] or r[5],
+                "matched_artist": r[7],
+                "artist_norm": r[8],
+                "match_tier": r[9],
+                "priority": int(r[10] or 3),
+                "plays": int(r[11] or 0),
+                "seen_live": bool(r[12]),
+                "times_seen_live": int(r[13] or 0),
+                "musicdb_albums": int(r[14] or 0),
+                "musicdb_favs": int(r[15] or 0),
+                "is_unheard_rec": bool(r[16]),
+            })
+
+    all_events: list[dict] = []
+    all_count = 0
+    venue_counts: dict[str, int] = {}
+    if events_pq.exists():
+        erows = con.execute(
+            f"""
+            select venue, venue_group, event_date, title, subtitle, genre, event_url, ticket_url, crawled_at
+            from read_parquet('{events_pq}')
+            """
+        ).fetchall()
+        all_count = len(erows)
+        if not updated_at and erows:
+            updated_at = erows[0][8]
+        for r in erows:
+            vg = r[1] or r[0]
+            venue_counts[vg] = venue_counts.get(vg, 0) + 1
+            if include_all:
+                if venue and vg.lower() != venue.lower() and (r[0] or "").lower() != venue.lower():
+                    continue
+                all_events.append({
+                    "venue": r[0],
+                    "venue_group": vg,
+                    "event_date": r[2] or "",
+                    "title": r[3],
+                    "subtitle": r[4] or "",
+                    "genre": r[5] or "",
+                    "event_url": r[6],
+                    "ticket_url": r[7] or r[6],
+                })
+    con.close()
+
+    venues = [{"name": k, "count": v} for k, v in sorted(venue_counts.items(), key=lambda x: (-x[1], x[0]))]
+    wishlist_count = sum(1 for m in matches if m["match_tier"] == "wishlist")
+    return {
+        "matched_count": len(matches),
+        "all_count": all_count,
+        "wishlist_count": wishlist_count,
+        "venues": venues,
+        "updated_at": updated_at,
+        "matches": matches,
+        "all_events": all_events[:250] if include_all else [],
+    }
+
+
+@app.post("/api/copenhagen-tours/refresh")
+def api_copenhagen_tours_refresh() -> dict:
+    """Re-scan Copenhagen's 7 indie venue calendars for upcoming shows."""
+    pipelines_dir = str(ROOT / "pipelines")
+    if pipelines_dir not in sys.path:
+        sys.path.insert(0, pipelines_dir)
+    import crawl_copenhagen_tours  # noqa: E402
+
+    try:
+        events, matches = crawl_copenhagen_tours.crawl_copenhagen_tours()
+        return {"ok": True, "all_count": len(events), "matched_count": len(matches)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Copenhagen tours refresh failed: {exc}") from exc
 
 
 @app.post("/api/shutdown")

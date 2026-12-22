@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Play, Sparkles, Plus, Check, X, ExternalLink, Search } from "lucide-react";
+import { Play, Sparkles, Plus, Check, X, ExternalLink, Search, Disc3, RefreshCw } from "lucide-react";
 
 export default function CrateDigger({ onPlay, onTriage }) {
+  const [view, setView] = useState("crate"); // 'crate' | 'labels'
   const [era, setEra] = useState("backlog");
   const [pool, setPool] = useState("all"); // 'all' | 'out_of_bubble' | 'scene_graph'
   const [brandNew, setBrandNew] = useState(true);
@@ -13,6 +14,14 @@ export default function CrateDigger({ onPlay, onTriage }) {
   const [vibePrompt, setVibePrompt] = useState("");
   const [vibeUnheardOnly, setVibeUnheardOnly] = useState(true);
   const [vibeMode, setVibeMode] = useState(false);
+
+  // Indie Label New-Release Radar
+  const [radarData, setRadarData] = useState(null);
+  const [radarLoading, setRadarLoading] = useState(false);
+  const [radarRefreshing, setRadarRefreshing] = useState(false);
+  const [radarUnheardOnly, setRadarUnheardOnly] = useState(true);
+  const [radarKnownOnly, setRadarKnownOnly] = useState(false);
+  const [radarLabel, setRadarLabel] = useState("");
 
   async function loadRecs() {
     setLoading(true);
@@ -29,6 +38,32 @@ export default function CrateDigger({ onPlay, onTriage }) {
       setItems(res.items || []);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function loadLabelRadar() {
+    setRadarLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        unheard_only: String(radarUnheardOnly),
+        known_artists_only: String(radarKnownOnly),
+        limit: "90",
+      });
+      if (radarLabel) qs.set("label", radarLabel);
+      const res = await fetch(`/api/label-radar?${qs}`).then(r => r.json());
+      setRadarData(res);
+    } finally {
+      setRadarLoading(false);
+    }
+  }
+
+  async function refreshLabelRadar() {
+    setRadarRefreshing(true);
+    try {
+      await fetch("/api/label-radar/refresh", { method: "POST" });
+      await loadLabelRadar();
+    } finally {
+      setRadarRefreshing(false);
     }
   }
 
@@ -50,13 +85,19 @@ export default function CrateDigger({ onPlay, onTriage }) {
   }
 
   useEffect(() => { loadRecs(); }, [era, pool, brandNew, maxPop]);
+  useEffect(() => { loadLabelRadar(); }, [radarUnheardOnly, radarKnownOnly, radarLabel]);
 
   async function handleAction(item, status) {
     await onTriage(item.canonical_album_key, status, item.artist, item.album);
     if (status === "heard" || status === "dismissed") {
       setItems(prev => prev.filter(x => x.canonical_album_key !== item.canonical_album_key));
+      setRadarData(prev => prev ? { ...prev, items: prev.items.filter(x => x.canonical_album_key !== item.canonical_album_key) } : prev);
     } else {
       setItems(prev => prev.map(x => x.canonical_album_key === item.canonical_album_key ? { ...x, triage_status: status } : x));
+      setRadarData(prev => prev ? {
+        ...prev,
+        items: prev.items.map(x => x.canonical_album_key === item.canonical_album_key ? { ...x, triage_status: status } : x),
+      } : prev);
     }
   }
 
@@ -69,7 +110,202 @@ export default function CrateDigger({ onPlay, onTriage }) {
 
   return (
     <div className="space-y-4">
-      {/* Zero-Shot CLAP Vibe Search Bar */}
+      {/* Mode Switcher: 4-Tower Crate vs Fresh Indie Label Drops */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 rounded-lg bg-[#111622] border border-slate-800 p-1 text-xs">
+          <button
+            onClick={() => setView("crate")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium transition ${
+              view === "crate" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" /> 4-Tower Crate &amp; Vibe Search
+          </button>
+          <button
+            onClick={() => setView("labels")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium transition ${
+              view === "labels" ? "bg-emerald-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Disc3 className="w-3.5 h-3.5" /> Fresh Indie Label Drops
+            {radarData?.unheard_count > 0 && (
+              <span className={`text-[10px] font-mono px-1.5 py-0 rounded-full ${
+                view === "labels" ? "bg-emerald-950/70 text-emerald-100" : "bg-emerald-500/20 text-emerald-300"
+              }`}>
+                {radarData.unheard_count} new
+              </span>
+            )}
+          </button>
+        </div>
+
+        {view === "labels" && (
+          <div className="flex items-center gap-2 text-xs">
+            {radarData?.updated_at && (
+              <span className="text-[11px] font-mono text-slate-500">
+                Scanned {radarData.updated_at.slice(0, 10)}
+              </span>
+            )}
+            <button
+              onClick={refreshLabelRadar}
+              disabled={radarRefreshing}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-emerald-500/50 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 text-emerald-200 font-medium transition"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${radarRefreshing ? "animate-spin" : ""}`} />
+              {radarRefreshing ? "Scanning 28 Labels..." : "Refresh Radar"}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {view === "labels" ? (
+        <div className="space-y-3">
+          {/* Indie Label Radar Filter Bar */}
+          <div className="rounded-xl border border-emerald-500/25 bg-[#111622] p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={radarUnheardOnly}
+                    onChange={e => setRadarUnheardOnly(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  Unheard drops only
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={radarKnownOnly}
+                    onChange={e => setRadarKnownOnly(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  Artists I already listen to
+                  {radarData?.known_artist_count > 0 && (
+                    <span className="text-[10px] font-mono text-indigo-300">({radarData.known_artist_count})</span>
+                  )}
+                </label>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400">
+                Watching your top {radarData?.labels?.length || 0} indie labels · last 180 days
+              </div>
+            </div>
+
+            {radarData?.labels?.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <button
+                  onClick={() => setRadarLabel("")}
+                  className={`px-2 py-0.5 rounded-full border transition ${
+                    !radarLabel
+                      ? "bg-emerald-600 border-emerald-400 text-white"
+                      : "bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700"
+                  }`}
+                >
+                  All Labels ({radarData.items?.length || 0})
+                </button>
+                {radarData.labels.map(lbl => (
+                  <button
+                    key={lbl.name}
+                    onClick={() => setRadarLabel(radarLabel === lbl.name ? "" : lbl.name)}
+                    className={`px-2 py-0.5 rounded-full border transition ${
+                      radarLabel === lbl.name
+                        ? "bg-emerald-600 border-emerald-400 text-white"
+                        : "bg-slate-900 border-slate-800 text-slate-300 hover:border-emerald-500/50"
+                    }`}
+                  >
+                    {lbl.name} <span className="opacity-65">({lbl.count})</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {radarLoading ? (
+            <div className="py-16 text-center text-xs text-slate-400">Loading fresh indie label releases...</div>
+          ) : !radarData?.items?.length ? (
+            <div className="py-16 text-center text-xs text-slate-400">
+              No releases match these filters — try clearing the label filter or clicking <strong>Refresh Radar</strong>.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {radarData.items.map(it => {
+                const isQueued = it.triage_status === "queued";
+                return (
+                  <div key={it.canonical_album_key} className={`rounded-xl border p-3.5 bg-[#111622] flex flex-col justify-between gap-3 transition ${isQueued ? "border-emerald-500/70" : "border-slate-800 hover:border-slate-700"}`}>
+                    <div className="flex gap-3">
+                      {it.cover_url ? (
+                        <img src={it.cover_url} alt="" className="w-16 h-16 rounded-lg object-cover border border-slate-800 shrink-0" />
+                      ) : (
+                        <div className="w-16 h-16 rounded-lg bg-slate-900 border border-slate-800 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="text-xs font-semibold truncate">{it.artist}</div>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-700 shrink-0">
+                            {it.release_date}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-300 truncate">{it.album}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          <span className="text-[10px] font-mono px-1.5 py-0 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            {it.watched_label}
+                          </span>
+                          {it.artist_plays > 0 && (
+                            <span className="text-[10px] font-mono px-1.5 py-0 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                              Known Artist · {it.artist_plays}p
+                            </span>
+                          )}
+                          <span className="text-[10px] font-mono text-slate-500">{it.total_tracks} trk</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-slate-800/80 text-xs">
+                      <button
+                        onClick={() => onPlay(it)}
+                        disabled={!it.deezer_album_id}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-35 text-white font-medium transition"
+                      >
+                        <Play className="w-3 h-3" /> Preview
+                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => handleAction(it, isQueued ? "clear" : "queued")}
+                          className={`flex items-center gap-1 px-2 py-1 rounded border transition ${isQueued ? "bg-emerald-600/20 border-emerald-500 text-emerald-300" : "border-slate-700 text-slate-300 hover:border-emerald-500"}`}
+                          title="Queue full album for Need to listen"
+                        >
+                          <Plus className="w-3 h-3" /> {isQueued ? "Queued" : "Crate"}
+                        </button>
+                        <button onClick={() => handleAction(it, "heard")} className="p-1.5 rounded border border-slate-800 text-slate-400 hover:text-amber-300 hover:border-amber-500/50" title="Already Heard">
+                          <Check className="w-3 h-3" />
+                        </button>
+                        <button onClick={() => handleAction(it, "dismissed")} className="p-1.5 rounded border border-slate-800 text-slate-400 hover:text-rose-400 hover:border-rose-500/50" title="Dismiss">
+                          <X className="w-3 h-3" />
+                        </button>
+                        <a
+                          href={`https://rateyourmusic.com/search?searchterm=${encodeURIComponent(`${it.artist} ${it.album}`)}&searchtype=l`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-1.5 py-1 rounded border border-slate-800 text-[10px] font-mono text-slate-400 hover:text-sky-300 hover:border-sky-500/50"
+                          title="Look up on RateYourMusic"
+                        >
+                          RYM
+                        </a>
+                        {it.spotify_url && (
+                          <a href={it.spotify_url} target="_blank" rel="noreferrer" className="p-1.5 rounded border border-slate-800 text-slate-400 hover:text-emerald-400" title="Open on Spotify">
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Zero-Shot CLAP Vibe Search Bar */}
       <form onSubmit={runVibe} className="rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <Sparkles className="w-4 h-4 text-indigo-400 shrink-0" />
@@ -237,6 +473,8 @@ export default function CrateDigger({ onPlay, onTriage }) {
             );
           })}
         </div>
+      )}
+        </>
       )}
     </div>
   );

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = ROOT / "data"
 STATE_DB_PATH = DATA_DIR / "user_state.sqlite"
 BACKUP_JSON_PATH = DATA_DIR / "user_triage_backup.json"
+CONCERT_RSVP_BACKUP_PATH = DATA_DIR / "user_concert_rsvp_backup.json"
 
 
 def _connect(db_path: Path = STATE_DB_PATH) -> sqlite3.Connection:
@@ -67,6 +68,16 @@ def init_state_store(
                 canonical_album_key TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (batch_id, canonical_album_key)
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS concert_rsvp (
+                show_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                artist TEXT,
+                venue TEXT,
+                event_date TEXT,
+                updated_at TEXT NOT NULL
             )
         """)
 
@@ -253,6 +264,16 @@ def get_recent_forgotten_keys(last_n_batches: int = 2, db_path: Path = STATE_DB_
                 PRIMARY KEY (batch_id, canonical_album_key)
             )
         """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS concert_rsvp (
+                show_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                artist TEXT,
+                venue TEXT,
+                event_date TEXT,
+                updated_at TEXT NOT NULL
+            )
+        """)
         batches = [
             r["batch_id"]
             for r in con.execute(
@@ -281,8 +302,74 @@ def record_forgotten_batch(batch_id: str, album_keys: Iterable[str], db_path: Pa
                 PRIMARY KEY (batch_id, canonical_album_key)
             )
         """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS concert_rsvp (
+                show_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                artist TEXT,
+                venue TEXT,
+                event_date TEXT,
+                updated_at TEXT NOT NULL
+            )
+        """)
         for k in album_keys:
             con.execute(
                 "INSERT OR IGNORE INTO forgotten_playlist_history (batch_id, canonical_album_key, created_at) VALUES (?, ?, ?)",
                 (batch_id, k, now),
             )
+
+
+def _ensure_concert_rsvp_table(con: sqlite3.Connection) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS concert_rsvp (
+            show_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            artist TEXT,
+            venue TEXT,
+            event_date TEXT,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+
+def get_concert_rsvp_map(db_path: Path = STATE_DB_PATH) -> dict[str, str]:
+    if not db_path.exists():
+        return {}
+    with _connect(db_path) as con:
+        _ensure_concert_rsvp_table(con)
+        rows = con.execute("SELECT show_id, status FROM concert_rsvp").fetchall()
+        return {r["show_id"]: r["status"] for r in rows}
+
+
+def set_concert_rsvp(
+    show_id: str,
+    status: str,
+    artist: str | None = None,
+    venue: str | None = None,
+    event_date: str | None = None,
+    db_path: Path = STATE_DB_PATH,
+    backup_path: Path = CONCERT_RSVP_BACKUP_PATH,
+) -> None:
+    with _connect(db_path) as con:
+        _ensure_concert_rsvp_table(con)
+        if status == "clear":
+            con.execute("DELETE FROM concert_rsvp WHERE show_id = ?", (show_id,))
+        else:
+            con.execute(
+                """
+                INSERT INTO concert_rsvp (show_id, status, artist, venue, event_date, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(show_id) DO UPDATE SET
+                    status = excluded.status,
+                    artist = COALESCE(excluded.artist, concert_rsvp.artist),
+                    venue = COALESCE(excluded.venue, concert_rsvp.venue),
+                    event_date = COALESCE(excluded.event_date, concert_rsvp.event_date),
+                    updated_at = excluded.updated_at
+                """,
+                (show_id, status, artist, venue, event_date, _now_iso()),
+            )
+        rows = con.execute(
+            "SELECT show_id, status, artist, venue, event_date, updated_at FROM concert_rsvp ORDER BY event_date, artist"
+        ).fetchall()
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { GitBranch, Search, Play, RefreshCw, ExternalLink, Compass, Plus, Expand, Sliders, MapPin, Ticket } from "lucide-react";
+import { GitBranch, Search, Play, Compass, Plus, Expand, Sliders } from "lucide-react";
 
 const LENS_META = {
   producer: { label: "Studio Producers", color: "#22d3ee", badge: "border-cyan-400/60 bg-cyan-500/15 text-cyan-200" },
@@ -288,7 +288,7 @@ function ForceGraphCanvas({ graph, lenses, activeNodeNorm, onSelectNode, onExpan
   }
 
   return (
-    <div className="relative rounded-xl border border-slate-800 overflow-hidden" style={{ height: 430 }}>
+    <div className="relative rounded-xl border border-slate-800 overflow-hidden" style={{ height: 540 }}>
       <canvas
         ref={cvRef}
         className="w-full h-full cursor-pointer"
@@ -322,9 +322,8 @@ function ForceGraphCanvas({ graph, lenses, activeNodeNorm, onSelectNode, onExpan
   );
 }
 
-export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
-  const [lab, setLab] = useState(null);
-  const [artistQuery, setArtistQuery] = useState("Foxing");
+export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy, focusArtist, onFocused }) {
+  const [artistQuery, setArtistQuery] = useState(focusArtist || "Foxing");
   const [graph, setGraph] = useState(null);
   const [selectedNodeNorm, setSelectedNodeNorm] = useState(null);
   const [selectedReason, setSelectedReason] = useState("");
@@ -337,49 +336,10 @@ export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
     peer: true,
   });
 
-  const [activeOnly, setActiveOnly] = useState(true);
-  const [forgMode, setForgMode] = useState("top");
-  const [clapFlow, setClapFlow] = useState(true);
-  const [forgBusy, setForgBusy] = useState(false);
-  const [forgMsg, setForgMsg] = useState("");
-  const [forgUrl, setForgUrl] = useState(null);
-
-  // Copenhagen Live Tour Alerting
-  const [cphData, setCphData] = useState(null);
-  const [cphMode, setCphMode] = useState("matched"); // 'matched' | 'all'
-  const [cphVenue, setCphVenue] = useState("");
-  const [cphRefreshing, setCphRefreshing] = useState(false);
-
-  async function loadCphTours(includeAll = false) {
-    const qs = new URLSearchParams({ include_all: String(includeAll) });
-    const d = await fetch(`/api/copenhagen-tours?${qs}`).then(r => r.json());
-    setCphData(d);
-  }
-
-  async function refreshCphTours() {
-    setCphRefreshing(true);
-    try {
-      await fetch("/api/copenhagen-tours/refresh", { method: "POST" });
-      await loadCphTours(cphMode === "all");
-    } finally {
-      setCphRefreshing(false);
-    }
-  }
-
   useEffect(() => {
-    fetch("/api/listening-lab").then(r => r.json()).then(d => {
-      setLab(d);
-      if (d?.forgotten_playlist?.url) setForgUrl(d.forgotten_playlist.url);
-    });
-    loadGraph("Foxing");
-    loadCphTours(false);
-  }, []);
-
-  useEffect(() => {
-    if (cphMode === "all" && cphData && !(cphData.all_events?.length)) {
-      loadCphTours(true);
-    }
-  }, [cphMode]);
+    loadGraph(focusArtist || "Foxing");
+    if (focusArtist && onFocused) onFocused();
+  }, [focusArtist]);
 
   async function loadGraph(name) {
     setArtistQuery(name);
@@ -405,35 +365,6 @@ export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
   }, [graph]);
 
   const activeMeta = graph?.nodes_meta?.[selectedNodeNorm] || graph?.center || null;
-
-  async function refreshForgottenSpotify() {
-    setForgBusy(true);
-    setForgMsg("Curating 10 full albums & CLAP album flow...");
-    try {
-      const res = await fetch("/api/spotify/forgotten-playlist", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: forgMode,
-          album_count: 10,
-          full_albums: true,
-          clap_sequence: clapFlow,
-          update_in_place: true,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setForgMsg(data.detail || "Spotify refresh failed");
-      } else {
-        setForgUrl(data.spotify_url);
-        setForgMsg(`${data.updated_existing ? "Refreshed" : "Created"} ${data.album_count} full albums (${data.track_count} tracks)!`);
-      }
-    } catch (_) {
-      setForgMsg("Network error refreshing Spotify playlist");
-    } finally {
-      setForgBusy(false);
-    }
-  }
 
   return (
     <div className="space-y-4">
@@ -514,7 +445,7 @@ export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
               />
             </div>
 
-            <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#111622] p-3.5 flex flex-col overflow-hidden" style={{ height: 430 }}>
+            <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#111622] p-3.5 flex flex-col overflow-hidden" style={{ height: 540 }}>
               {activeMeta ? (
                 <>
                   <div className="pb-3 border-b border-slate-800 space-y-2 shrink-0">
@@ -638,286 +569,6 @@ export default function SceneLab({ onPlay, onTriage, onOpenInGalaxy }) {
         )}
       </div>
 
-      {/* Upcoming Shows in Copenhagen (Live Tour Alerting) */}
-      {cphData && (
-        <div className="rounded-xl border border-pink-500/25 bg-[#111622] p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold flex items-center gap-2">
-                <MapPin className="w-4 h-4 text-pink-400" /> Upcoming Shows in Copenhagen
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30">
-                  {cphData.matched_count} taste matches · {cphData.wishlist_count} never seen live
-                </span>
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Live scan across VEGA, Loppen, Stengade, ALICE cph, Rust, Pumpehuset &amp; Hotel Cecil ({cphData.all_count} upcoming bills) matched against your wishlist, favorites &amp; Crate recs.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <div className="flex items-center rounded-md border border-slate-800 bg-slate-950 p-0.5">
-                <button
-                  onClick={() => setCphMode("matched")}
-                  className={`px-2.5 py-1 rounded text-[11px] font-medium transition ${
-                    cphMode === "matched" ? "bg-pink-600 text-white" : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  My Taste ({cphData.matched_count})
-                </button>
-                <button
-                  onClick={() => setCphMode("all")}
-                  className={`px-2.5 py-1 rounded text-[11px] font-medium transition ${
-                    cphMode === "all" ? "bg-slate-700 text-white" : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  All CPH ({cphData.all_count})
-                </button>
-              </div>
-              <button
-                onClick={refreshCphTours}
-                disabled={cphRefreshing}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-pink-500/40 bg-pink-500/10 hover:bg-pink-500/20 disabled:opacity-50 text-pink-200 text-[11px] font-medium transition"
-              >
-                <RefreshCw className={`w-3 h-3 ${cphRefreshing ? "animate-spin" : ""}`} />
-                {cphRefreshing ? "Scanning..." : "Refresh Venues"}
-              </button>
-            </div>
-          </div>
-
-          {cphData.venues?.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <button
-                onClick={() => setCphVenue("")}
-                className={`px-2 py-0.5 rounded-full border transition ${
-                  !cphVenue ? "bg-pink-600 border-pink-400 text-white" : "bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700"
-                }`}
-              >
-                All Venues
-              </button>
-              {cphData.venues.map(v => (
-                <button
-                  key={v.name}
-                  onClick={() => setCphVenue(cphVenue === v.name ? "" : v.name)}
-                  className={`px-2 py-0.5 rounded-full border transition ${
-                    cphVenue === v.name
-                      ? "bg-pink-600 border-pink-400 text-white"
-                      : "bg-slate-900 border-slate-800 text-slate-300 hover:border-pink-500/50"
-                  }`}
-                >
-                  {v.name} <span className="opacity-60">({v.count})</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {(() => {
-            const rawList = cphMode === "matched" ? (cphData.matches || []) : (cphData.all_events || []);
-            const rows = cphVenue
-              ? rawList.filter(r => r.venue_group === cphVenue || r.venue === cphVenue)
-              : rawList;
-            if (!rows.length) {
-              return <div className="py-8 text-center text-xs text-slate-500">No upcoming shows match this venue filter.</div>;
-            }
-            return (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1">
-                {rows.map((ev, idx) => {
-                  const tierBadge =
-                    ev.match_tier === "wishlist"
-                      ? { label: `NEVER SEEN LIVE · ${ev.plays}p`, cls: "bg-pink-500/15 text-pink-300 border-pink-500/40" }
-                      : ev.match_tier === "favorite"
-                        ? { label: `FAVORITE · ${ev.plays}p`, cls: "bg-amber-500/15 text-amber-300 border-amber-500/40" }
-                        : ev.match_tier === "unheard_rec"
-                          ? { label: "UNHEARD CRATE REC", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40" }
-                          : ev.match_tier === "heard"
-                            ? { label: `HEARD · ${ev.plays}p`, cls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/40" }
-                            : null;
-                  return (
-                    <div key={`${ev.venue}-${ev.event_date}-${ev.title}-${idx}`} className="p-2.5 rounded-lg bg-slate-900/75 border border-slate-800 hover:border-slate-700 flex flex-col justify-between gap-2 text-xs">
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] text-cyan-300">{ev.event_date || "TBA"}</span>
-                          <span className="font-mono text-[10px] px-1.5 py-0 rounded bg-slate-800 text-slate-200 border border-slate-700 truncate max-w-[130px]">
-                            {ev.venue}
-                          </span>
-                        </div>
-                        <div className="font-semibold text-slate-100 truncate" title={ev.title}>
-                          {ev.matched_artist || ev.title}
-                        </div>
-                        {ev.matched_artist && ev.title.toLowerCase() !== ev.matched_artist.toLowerCase() && (
-                          <div className="text-[11px] text-slate-400 truncate" title={ev.title}>{ev.title}</div>
-                        )}
-                        {!ev.matched_artist && ev.subtitle && (
-                          <div className="text-[11px] text-slate-400 truncate">{ev.subtitle}</div>
-                        )}
-                        {tierBadge && (
-                          <span className={`inline-block text-[10px] font-mono px-1.5 py-0 rounded border ${tierBadge.cls}`}>
-                            {tierBadge.label}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-slate-800/70 text-[11px]">
-                        <a
-                          href={ev.ticket_url || ev.event_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex items-center gap-1 text-pink-300 hover:text-pink-200 font-medium"
-                        >
-                          <Ticket className="w-3 h-3" /> Show / Tickets <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                        {ev.matched_artist && (
-                          <button
-                            onClick={() => loadGraph(ev.matched_artist)}
-                            className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-800 text-slate-400 hover:text-indigo-300 hover:border-indigo-500/50"
-                            title="Explore artist in Scenealogy above"
-                          >
-                            Scene ↑
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* 12-Year Listening Lab Row */}
-      {lab && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5">
-            <h3 className="text-sm font-semibold">12-Year Listening Timeline (2014–2026)</h3>
-            <div className="space-y-1.5 text-xs">
-              {lab.drift.map(d => (
-                <div key={d.year} className="flex items-center gap-2">
-                  <span className="w-10 font-mono text-slate-400">{d.year}</span>
-                  <div className="flex-1 h-4 rounded bg-slate-900 overflow-hidden">
-                    <div className="h-full bg-indigo-500/80 rounded" style={{ width: `${Math.min(100, (d.plays / 26000) * 100)}%` }} />
-                  </div>
-                  <span className="w-14 text-right font-mono">{d.plays.toLocaleString()}</span>
-                  <span className="w-14 text-right font-mono text-emerald-400">{d.discovery_pct}% new</span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold">Forgotten Obsessions</h3>
-              <span className="text-[10px] font-mono text-slate-400">35+ plays · 2y+ untouched</span>
-            </div>
-
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5 space-y-2 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <select
-                  value={forgMode}
-                  onChange={e => setForgMode(e.target.value)}
-                  className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-200"
-                >
-                  <option value="top">Top Ranked (10 full albums)</option>
-                  <option value="rotating">Weighted Shuffle (10 full albums)</option>
-                  <option value="deep_cut">4y+ Deep Cuts (10 full albums)</option>
-                </select>
-                <label className="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
-                  <input type="checkbox" checked={clapFlow} onChange={e => setClapFlow(e.target.checked)} className="accent-indigo-500" />
-                  CLAP Flow
-                </label>
-                <button
-                  onClick={refreshForgottenSpotify}
-                  disabled={forgBusy}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-medium"
-                >
-                  <RefreshCw className={`w-3 h-3 ${forgBusy ? "animate-spin" : ""}`} />
-                  {forgUrl ? "Refresh Spotify" : "Push to Spotify"}
-                </button>
-              </div>
-              {(forgMsg || forgUrl) && (
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="text-slate-300 truncate">{forgMsg || (lab.forgotten_playlist?.updated_at ? `Last synced ${lab.forgotten_playlist.updated_at}` : "Pinned playlist ready")}</span>
-                  {forgUrl && (
-                    <a href={forgUrl} target="_blank" rel="noreferrer" className="text-emerald-300 hover:text-emerald-200 font-mono flex items-center gap-0.5 shrink-0">
-                      Open <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1 text-xs">
-              {lab.forgotten.map(f => (
-                <div key={f.key} className="p-2 rounded bg-slate-900/70 border border-slate-800 flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium truncate">{f.artist} — {f.album}</div>
-                    <div className="text-[11px] font-mono text-slate-400">Last spun {f.last_played} · {f.active_months} mos</div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {f.deezer_album_id && onPlay && (
-                      <button
-                        onClick={() => onPlay(f)}
-                        className="p-1 rounded bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white"
-                        title="Play 30s Preview"
-                      >
-                        <Play className="w-3 h-3" />
-                      </button>
-                    )}
-                    <span className="font-mono text-amber-400">{f.plays}p</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold">Live Concert Wishlist</h3>
-              <button
-                onClick={() => setActiveOnly(v => !v)}
-                className={`text-[10px] font-mono px-2 py-0.5 rounded border transition ${
-                  activeOnly
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
-                    : "border-slate-700 bg-slate-900 text-slate-400"
-                }`}
-                title="Hide disbanded bands & deceased artists (via MusicBrainz life-span)"
-              >
-                {activeOnly ? "Touring Only" : "All Acts"}
-              </button>
-            </div>
-            {(() => {
-              const endedCount = lab.live_wishlist.filter(w => w.ended).length;
-              const rows = activeOnly ? lab.live_wishlist.filter(w => !w.ended) : lab.live_wishlist;
-              return (
-                <>
-                  {endedCount > 0 && (
-                    <div className="text-[11px] text-slate-400">
-                      {activeOnly
-                        ? `Hiding ${endedCount} disbanded / deceased acts`
-                        : `Showing all ${lab.live_wishlist.length} (${endedCount} ended)`}
-                    </div>
-                  )}
-                  <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1 text-xs">
-                    {rows.slice(0, 35).map(w => (
-                      <div key={w.artist} className={`p-2 rounded border flex items-center justify-between gap-2 ${w.ended ? "bg-slate-950/60 border-slate-800/60 opacity-65" : "bg-slate-900/70 border-slate-800"}`}>
-                        <div className="min-w-0">
-                          <div className="font-medium truncate flex items-center gap-1.5">
-                            <span className="truncate">{w.artist}</span>
-                            {w.ended && (
-                              <span className="text-[9px] font-mono px-1 py-0 rounded bg-slate-800 text-slate-400 shrink-0">
-                                {w.artist_type === "Person" ? "Deceased" : "Ended"}{w.end_date ? ` ${w.end_date.slice(0, 4)}` : ""}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-400">{w.span} · {w.albums} albums</div>
-                        </div>
-                        <span className="font-mono text-pink-400 shrink-0">{w.plays}p</span>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              );
-            })()}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -1,13 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Disc3, Compass, GitBranch, Play, Pause, Volume2, ListMusic, Send, X, Power } from "lucide-react";
+import { Disc3, Compass, GitBranch, Ticket, BarChart3, Play, Pause, Volume2, ListMusic, Send, X, Power } from "lucide-react";
 import CrateDigger from "./components/CrateDigger.jsx";
 import SonicUniverse from "./components/SonicUniverse.jsx";
+import ConcertsView from "./components/ConcertsView.jsx";
 import SceneLab from "./components/SceneLab.jsx";
+import ListeningLabView from "./components/ListeningLabView.jsx";
 
 export default function App() {
-  const [tab, setTab] = useState("crate");
+  const [tab, setTab] = useState("discover");
   const [galaxyFocusArtist, setGalaxyFocusArtist] = useState(null);
+  const [sceneFocusArtist, setSceneFocusArtist] = useState(null);
   const [health, setHealth] = useState(null);
+  const [concertBadge, setConcertBadge] = useState(null);
   const [queue, setQueue] = useState({ queued: [], staged_musicdb: [], target_playlist: null });
   const [showQueue, setShowQueue] = useState(false);
   const [appendExisting, setAppendExisting] = useState(true);
@@ -21,12 +25,14 @@ export default function App() {
 
   async function refreshMeta() {
     try {
-      const [h, q] = await Promise.all([
+      const [h, q, c] = await Promise.all([
         fetch("/api/health").then(r => r.json()),
         fetch("/api/queue").then(r => r.json()),
+        fetch("/api/copenhagen-tours").then(r => r.json()).catch(() => null),
       ]);
       setHealth(h);
       setQueue(q);
+      if (c && typeof c.matched_count === "number") setConcertBadge(c.matched_count);
     } catch (_) {}
   }
 
@@ -116,51 +122,58 @@ export default function App() {
   }
 
   const tabs = [
-    { id: "crate", label: "Crate Digger & Vibe Search", icon: Disc3 },
-    { id: "universe", label: "Sonic Universe (UMAP / Thayer)", icon: Compass },
-    { id: "scene", label: "Scene Graph & 12y Lab", icon: GitBranch },
+    { id: "discover", label: "Discover", icon: Disc3 },
+    { id: "galaxy", label: "Galaxy", icon: Compass },
+    { id: "concerts", label: "Concerts", icon: Ticket, badge: concertBadge },
+    { id: "scenealogy", label: "Scenealogy", icon: GitBranch },
+    { id: "lab", label: "Lab", icon: BarChart3 },
   ];
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0b0e14] text-slate-100 pb-20">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0b0e14]/95 backdrop-blur px-5 py-3">
+      {/* Slim, Uncluttered Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0b0e14]/95 backdrop-blur px-5 py-2.5">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
               <Disc3 className="w-4 h-4" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-semibold tracking-tight">Sonic Lake</h1>
-                {health && (
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-400">
-                    {health.deduped_listens.toLocaleString()} listens · {health.unheard_albums.toLocaleString()} unheard · {health.clap_embedded} CLAP 512-D
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-400">DuckDB + dbt Warehouse · 4-Tower RecSys (CLAP · Scene Graph PPR · Session Item2Vec)</p>
-            </div>
+            <h1 className="text-sm font-semibold tracking-tight">Sonic Lake</h1>
+            {health && (
+              <span
+                className="hidden xl:inline-block text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-900/90 border border-slate-800 text-slate-500"
+                title={`${health.deduped_listens.toLocaleString()} listens · ${health.unheard_albums.toLocaleString()} unheard albums · ${health.clap_embedded} CLAP 512-D embeddings`}
+              >
+                {Math.round(health.deduped_listens / 1000)}k listens · {health.clap_embedded.toLocaleString()} stars
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <nav className="flex items-center gap-1">
-              {tabs.map(({ id, label, icon: Icon }) => (
-                <button
-                  key={id}
-                  onClick={() => setTab(id)}
-                  className={`flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md border transition ${
-                    tab === id
-                      ? "bg-indigo-600 border-indigo-500 text-white"
-                      : "bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700"
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  {label}
-                </button>
-              ))}
-            </nav>
+          <nav className="flex items-center gap-1 rounded-lg bg-slate-900/80 border border-slate-800/90 p-1">
+            {tabs.map(({ id, label, icon: Icon, badge }) => (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                className={`flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md transition ${
+                  tab === id
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/60"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {label}
+                {badge > 0 && (
+                  <span className={`text-[10px] font-mono px-1.5 py-0 rounded-full ${
+                    tab === id ? "bg-indigo-950/70 text-indigo-100" : "bg-pink-500/15 text-pink-300"
+                  }`}>
+                    {badge}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
 
+          <div className="flex items-center gap-2">
             <button
               onClick={() => setShowQueue(v => !v)}
               className="flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition"
@@ -186,8 +199,8 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-4">
-        {tab === "crate" && <CrateDigger onPlay={playAlbum} onTriage={triageAlbum} />}
-        {tab === "universe" && (
+        {tab === "discover" && <CrateDigger onPlay={playAlbum} onTriage={triageAlbum} />}
+        {tab === "galaxy" && (
           <SonicUniverse
             onPlay={playAlbum}
             onTriage={triageAlbum}
@@ -197,16 +210,27 @@ export default function App() {
             onFocused={() => setGalaxyFocusArtist(null)}
           />
         )}
-        {tab === "scene" && (
-          <SceneLab
-            onPlay={playAlbum}
-            onTriage={triageAlbum}
-            onOpenInGalaxy={artistName => {
-              setGalaxyFocusArtist(artistName);
-              setTab("universe");
+        {tab === "concerts" && (
+          <ConcertsView
+            onOpenScenealogy={artistName => {
+              setSceneFocusArtist(artistName);
+              setTab("scenealogy");
             }}
           />
         )}
+        {tab === "scenealogy" && (
+          <SceneLab
+            onPlay={playAlbum}
+            onTriage={triageAlbum}
+            focusArtist={sceneFocusArtist}
+            onFocused={() => setSceneFocusArtist(null)}
+            onOpenInGalaxy={artistName => {
+              setGalaxyFocusArtist(artistName);
+              setTab("galaxy");
+            }}
+          />
+        )}
+        {tab === "lab" && <ListeningLabView onPlay={playAlbum} />}
       </main>
 
       {/* Queued Crate Slide-over */}

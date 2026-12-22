@@ -145,14 +145,26 @@ def test_copenhagen_tour_matcher_avoids_single_word_false_positives() -> None:
     events = [
         {"venue": "Loppen", "venue_group": "Loppen", "event_date": "2027-04-16", "title": "DO NOTHING", "subtitle": "", "event_url": "https://loppen.dk/1", "ticket_url": "https://loppen.dk/1"},
         {"venue": "Stengade", "venue_group": "Stengade", "event_date": "2027-01-16", "title": "He Who Saw The Abyss + Nothing Noble", "subtitle": "", "event_url": "https://stengade.dk/1", "ticket_url": "https://stengade.dk/1"},
+        {"venue": "Drop inn", "venue_group": "Drop inn", "event_date": "2027-01-10", "title": "THE KVB TRIBUTE", "subtitle": "", "event_url": "https://dropinn.dk/1", "ticket_url": "https://dropinn.dk/1"},
         {"venue": "Loppen", "venue_group": "Loppen", "event_date": "2027-03-05", "title": "BLAZE FESTIVAL + THE KVB + WINONA RYDERS", "subtitle": "", "event_url": "https://loppen.dk/2", "ticket_url": "https://loppen.dk/2"},
         {"venue": "ALICE cph", "venue_group": "ALICE cph", "event_date": "2027-03-02", "title": "Hesse Kassel CL", "subtitle": "", "event_url": "https://alicecph.com/1", "ticket_url": "https://alicecph.com/1"},
     ]
     matched = cph.match_events(events, artists)
     matched_names = [m["matched_artist"] for m in matched]
     assert "Nothing" not in matched_names
-    assert "The KVB" in matched_names
+    assert matched_names.count("The KVB") == 1  # tribute filtered out, real bill matched
     assert "Hesse Kassel" in matched_names
+
+
+def test_concert_rsvp_roundtrip(tmp_path: Path) -> None:
+    db = tmp_path / "user_state.sqlite"
+    bak = tmp_path / "user_concert_rsvp_backup.json"
+    state_store.init_state_store(duckdb_path=None, db_path=db)
+    state_store.set_concert_rsvp("loppen::2027-03-02::wishy", "ticket", "Wishy", "Loppen", "2027-03-02", db_path=db, backup_path=bak)
+    assert state_store.get_concert_rsvp_map(db_path=db)["loppen::2027-03-02::wishy"] == "ticket"
+    assert len(json.loads(bak.read_text())) == 1
+    state_store.set_concert_rsvp("loppen::2027-03-02::wishy", "clear", db_path=db, backup_path=bak)
+    assert "loppen::2027-03-02::wishy" not in state_store.get_concert_rsvp_map(db_path=db)
 
 
 def test_label_radar_query_cleaning() -> None:

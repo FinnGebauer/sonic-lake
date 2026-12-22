@@ -25,8 +25,14 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Scrubbed `483` stock-music / studying / chillout / sampler stinkers (`Silent Star Music`, `Lachini Media`, `EXMGE Music`, `Ravens Tree`, `pop < 6`) from `mart_unheard_candidates` and `/api/universe` (`3,145` clean galaxy stars).
   - Added 1-click **`RYM`** release-search links across Crate Digger, Sonic Universe, and Scenealogy, unlocked `+ Crate` for *any* album in Scenealogy (heard or unheard), and wired `+` / `Push to Need to listen` to append full albums (duplicate-safe) straight into your existing Spotify playlist.
 - [x] **Indie Label New-Release Radar + Copenhagen Live Tour Alerting** *(v1.3)*
-  - Built `pipelines/crawl_label_radar.py` watching your top 28 non-major MusicDB indie labels (*Big Scary Monsters, Domino, Sub Pop, Run For Cover, Dead Oceans, 4AD, Saddle Creek, Matador, Deathwish, Topshelf, Rough Trade, Jagjaguwar, Partisan, City Slang, Bella Union, Counter Intuitive, etc.*) over a rolling 180-day 2026–2027 window, verifying Spotify's actual `label` field via `/v1/albums`, cross-checking `is_unheard` & `artist_plays`, and attaching Deezer 30s previews (`123` verified drops, `93` unheard, `36` from artists you already listen to) in a new **Fresh Indie Label Drops** tab inside Crate Digger.
-  - Built `pipelines/crawl_copenhagen_tours.py` scanning 7 open Copenhagen indie venue calendars (**VEGA** [Store/Lille/Ideal Bar via Payload CMS API], **Loppen**, **Stengade**, **ALICE cph**, **Hotel Cecil**, **Pumpehuset**, **Rust** — `334` upcoming bills) and matching against your Live Wishlist, MusicDB Favorites, 12y ListenBrainz history, and top Crate Digger unheard recs with zero-false-positive bill-segment parsing (`35` taste matches, `24` never seen live!), surfaced in a new **Upcoming Shows in Copenhagen** panel in Scene & Lab.
+  - Built `pipelines/crawl_label_radar.py` watching your top 28 non-major MusicDB indie labels (*Big Scary Monsters, Domino, Sub Pop, Run For Cover, Dead Oceans, 4AD, Saddle Creek, Matador, Deathwish, Topshelf, Rough Trade, Jagjaguwar, Partisan, City Slang, Bella Union, Counter Intuitive, etc.*) over a rolling 180-day 2026–2027 window, verifying Spotify's actual `label` field via `/v1/albums`, cross-checking `is_unheard` & `artist_plays`, and attaching Deezer 30s previews (`123` verified drops, `93` unheard, `36` from artists you already listen to).
+  - Built `pipelines/crawl_copenhagen_tours.py` matching upcoming Copenhagen bills against your Live Wishlist, MusicDB Favorites, 12y ListenBrainz history, and top Crate Digger unheard recs with zero-false-positive bill-segment parsing.
+- [x] **48-Venue Copenhagen Concert Finder (`koncerterkbh.dk`) + Show RSVPs + Google Calendar Conflicts + 5-Tab UI Redesign + Friday/Sunday Automations** *(v1.4)*
+  - Upgraded `pipelines/crawl_copenhagen_tours.py` to pull `1,371` upcoming concerts across `47–48` Copenhagen venues via `koncerterkbh.dk/ajax/get` + VEGA Payload API supplement, adding tribute/deceased-act filtering (`73` clean taste matches including support acts!).
+  - Added `pipelines/sync_gcalendar.py` syncing Personal + Family Google Calendars (`data/bronze/raw_gcal_events.parquet`) so every concert card automatically flags **`On Calendar`** (e.g. *Wishy*, *Rigmor*, *Editors*), **`Calendar Conflict`** (e.g. travel/vacation/birthdays), **`Evening Free`**, and **Same-Night Venue Clashes**.
+  - Added persistent concert RSVP statuses (`Ticket`, `Interested`, `Can't Go`, `Hide`) in `data/user_state.sqlite` (`POST /api/concerts/rsvp` + JSON backup).
+  - Cleaned up the UI from 3 crowded tabs into **5 focused views**: **`Discover`** · **`Galaxy`** · **`Concerts`** · **`Scenealogy`** · **`Lab`**.
+  - Scheduled **Friday 10:00 CPH Label Radar** and expanded **Sunday 09:00 CPH** automation to refresh Forgotten Obsessions, Copenhagen Concerts, and Google Calendar conflicts together.
 
 ---
 
@@ -36,7 +42,7 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Overnight M1 MPS pass encoding all three 10-second windows per 30-second preview (3× acoustic context per track).
 - [ ] **Bandcamp Direct Label RSS Feed Extension**
   - Supplement Spotify Label Radar with Bandcamp-exclusive underground drops (splits, tapes, small-run indie releases not on Spotify).
+- [ ] **One-Click "Add Concert to Google Calendar"**
+  - Optional button when marking a show `🎟️ Ticket` to create the calendar hold directly on `Finn's calendar`.
 - [ ] **Expand Live Tour Alerting to Additional Cities (e.g. Berlin / Aarhus / Malmö)**
   - Add optional city tabs alongside Copenhagen when traveling.
-- [ ] **Sunday Weekly Digest / Automated Radar & Concert Refresh**
-  - Optionally bundle `make label-radar && make cph-tours` into the Sunday morning automation so fresh label drops and newly announced Copenhagen gigs are waiting every Sunday.

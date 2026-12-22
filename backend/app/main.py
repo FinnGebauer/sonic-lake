@@ -86,6 +86,14 @@ class TriageReq(BaseModel):
     album: str | None = None
 
 
+class ConcertRsvpReq(BaseModel):
+    show_id: str
+    status: Literal["ticket", "interested", "cant_go", "hidden", "clear"]
+    artist: str | None = None
+    venue: str | None = None
+    event_date: str | None = None
+
+
 class VibeReq(BaseModel):
     prompt: str
     unheard_only: bool = False
@@ -1183,56 +1191,158 @@ def api_label_radar_refresh(lookback_days: int = Query(180, ge=30, le=365)) -> d
         raise HTTPException(status_code=500, detail=f"Label radar refresh failed: {exc}") from exc
 
 
+@app.post("/api/concerts/rsvp")
+def api_concert_rsvp(req: ConcertRsvpReq) -> dict:
+    """Persist user RSVP status (ticket / interested / cant_go / hidden / clear) for a concert."""
+    state_store.set_concert_rsvp(
+        show_id=req.show_id,
+        status=req.status,
+        artist=req.artist,
+        venue=req.venue,
+        event_date=req.event_date,
+    )
+    return {"ok": True, "show_id": req.show_id, "status": req.status}
+
+
 @app.get("/api/copenhagen-tours")
 def api_copenhagen_tours(
     venue: str | None = Query(None),
     include_all: bool = Query(False),
 ) -> dict:
-    """Upcoming Copenhagen indie concerts matched against your wishlist, favorites, and Crate recs."""
+    """Upcoming Copenhagen concerts across 48 venues, enriched with RSVP state,
+    Google Calendar evening/all-day conflicts, and same-night show clashes."""
     matches_pq = ROOT / "data" / "bronze" / "raw_copenhagen_matches.parquet"
     events_pq = ROOT / "data" / "bronze" / "raw_copenhagen_events.parquet"
+    gcal_pq = ROOT / "data" / "bronze" / "raw_gcal_events.parquet"
     if not matches_pq.exists() and not events_pq.exists():
         return {
             "matched_count": 0, "all_count": 0, "wishlist_count": 0,
-            "venues": [], "updated_at": None, "matches": [], "all_events": [],
+            "ticket_count": 0, "interested_count": 0, "clash_days": 0,
+            "venues": [], "updated_at": None, "calendar_synced_at": None,
+            "matches": [], "all_events": [],
         }
 
+    rsvp_map = state_store.get_concert_rsvp_map()
     con = get_con()
+
+    # Load Google Calendar day-slots (Personal + Family)
+    gcal_by_date: dict[str, list[dict]] = {}
+    calendar_synced_at = None
+    if gcal_pq.exists():
+        grows = con.execute(
+            f"""
+            select event_date, calendar, title, title_norm, location, all_day,
+                   start_time, end_time, evening_conflict, synced_at
+            from read_parquet('{gcal_pq}')
+            """
+        ).fetchall()
+        if grows:
+            calendar_synced_at = grows[0][9]
+        for gr in grows:
+            gcal_by_date.setdefault(gr[0], []).append({
+                "calendar": gr[1],
+                "title": gr[2],
+                "title_norm": gr[3] or "",
+                "location": gr[4] or "",
+                "all_day": bool(gr[5]),
+                "start_time": gr[6] or "",
+                "end_time": gr[7] or "",
+                "evening_conflict": bool(gr[8]),
+            })
+
+    def _calendar_info(ev_date: str, artist_norm: str) -> tuple[str, list[dict], dict | None]:
+        if not gcal_pq.exists() or not ev_date:
+            return "unknown", [], None
+        slots = [s for s in gcal_by_date.get(ev_date, []) if s["evening_conflict"]]
+        if not slots:
+            return "free", [], None
+        on_cal = None
+        conflicts: list[dict] = []
+        for s in slots:
+            tn = s["title_norm"]
+            if artist_norm and len(artist_norm) >= 3 and (artist_norm == tn or f" {artist_norm} " in f" {tn} "):
+                on_cal = s
+            else:
+                conflicts.append(s)
+        if on_cal and not conflicts:
+            return "on_calendar", [], on_cal
+        if on_cal and conflicts:
+            return "on_calendar_with_conflict", conflicts, on_cal
+        return "conflict", conflicts, None
+
     matches: list[dict] = []
     updated_at = None
     if matches_pq.exists():
         mrows = con.execute(
             f"""
-            select venue, venue_group, event_date, title, subtitle, event_url, ticket_url,
-                   matched_artist, artist_norm, match_tier, priority, plays, seen_live,
+            select show_id, venue, venue_group, event_date, event_time, title, subtitle,
+                   ticket_status, image_url, event_url, ticket_url, matched_artist,
+                   artist_norm, match_tier, priority, plays, seen_live,
                    times_seen_live, musicdb_albums, musicdb_favs, is_unheard_rec, crawled_at
             from read_parquet('{matches_pq}')
             """
         ).fetchall()
         if mrows:
-            updated_at = mrows[0][17]
+            updated_at = mrows[0][21]
         for r in mrows:
-            if venue and r[1].lower() != venue.lower() and r[0].lower() != venue.lower():
+            if venue and r[2].lower() != venue.lower() and r[1].lower() != venue.lower():
                 continue
+            sid = r[0]
+            ev_date = r[3] or ""
+            anorm = r[12] or ""
+            cal_status, cal_conflicts, cal_match = _calendar_info(ev_date, anorm)
             matches.append({
-                "venue": r[0],
-                "venue_group": r[1],
-                "event_date": r[2] or "",
-                "title": r[3],
-                "subtitle": r[4] or "",
-                "event_url": r[5],
-                "ticket_url": r[6] or r[5],
-                "matched_artist": r[7],
-                "artist_norm": r[8],
-                "match_tier": r[9],
-                "priority": int(r[10] or 3),
-                "plays": int(r[11] or 0),
-                "seen_live": bool(r[12]),
-                "times_seen_live": int(r[13] or 0),
-                "musicdb_albums": int(r[14] or 0),
-                "musicdb_favs": int(r[15] or 0),
-                "is_unheard_rec": bool(r[16]),
+                "show_id": sid,
+                "venue": r[1],
+                "venue_group": r[2],
+                "event_date": ev_date,
+                "event_time": r[4] or "",
+                "title": r[5],
+                "subtitle": r[6] or "",
+                "ticket_status": r[7] or "",
+                "image_url": r[8] or "",
+                "event_url": r[9],
+                "ticket_url": r[10] or r[9],
+                "matched_artist": r[11],
+                "artist_norm": anorm,
+                "match_tier": r[13],
+                "priority": int(r[14] or 3),
+                "plays": int(r[15] or 0),
+                "seen_live": bool(r[16]),
+                "times_seen_live": int(r[17] or 0),
+                "musicdb_albums": int(r[18] or 0),
+                "musicdb_favs": int(r[19] or 0),
+                "is_unheard_rec": bool(r[20]),
+                "rsvp_status": rsvp_map.get(sid),
+                "calendar_status": cal_status,
+                "calendar_conflicts": cal_conflicts,
+                "calendar_match": cal_match,
+                "same_night_clashes": [],
             })
+
+    # Compute same-night clashes across non-hidden matched shows at DIFFERENT venues
+    # (Two matched artists at the SAME venue on the same night are a double-bill bonus, not a clash!)
+    by_date: dict[str, list[dict]] = {}
+    for m in matches:
+        if m["event_date"] and m["rsvp_status"] != "hidden":
+            by_date.setdefault(m["event_date"], []).append(m)
+    clash_days = 0
+    for d, group in by_date.items():
+        distinct_venues = {x["venue"] for x in group}
+        if len(distinct_venues) > 1:
+            clash_days += 1
+            for m in group:
+                m["same_night_clashes"] = [
+                    {
+                        "show_id": o["show_id"],
+                        "matched_artist": o["matched_artist"],
+                        "venue": o["venue"],
+                        "rsvp_status": o["rsvp_status"],
+                        "on_calendar": o["calendar_status"] in ("on_calendar", "on_calendar_with_conflict"),
+                    }
+                    for o in group
+                    if o["show_id"] != m["show_id"] and o["venue"] != m["venue"]
+                ]
 
     all_events: list[dict] = []
     all_count = 0
@@ -1240,41 +1350,57 @@ def api_copenhagen_tours(
     if events_pq.exists():
         erows = con.execute(
             f"""
-            select venue, venue_group, event_date, title, subtitle, genre, event_url, ticket_url, crawled_at
+            select venue, venue_group, event_date, event_time, title, subtitle, genre,
+                   ticket_status, image_url, event_url, ticket_url, crawled_at
             from read_parquet('{events_pq}')
             """
         ).fetchall()
         all_count = len(erows)
         if not updated_at and erows:
-            updated_at = erows[0][8]
+            updated_at = erows[0][11]
         for r in erows:
             vg = r[1] or r[0]
             venue_counts[vg] = venue_counts.get(vg, 0) + 1
             if include_all:
                 if venue and vg.lower() != venue.lower() and (r[0] or "").lower() != venue.lower():
                     continue
+                ev_date = r[2] or ""
+                cal_status, cal_conflicts, _ = _calendar_info(ev_date, "")
                 all_events.append({
                     "venue": r[0],
                     "venue_group": vg,
-                    "event_date": r[2] or "",
-                    "title": r[3],
-                    "subtitle": r[4] or "",
-                    "genre": r[5] or "",
-                    "event_url": r[6],
-                    "ticket_url": r[7] or r[6],
+                    "event_date": ev_date,
+                    "event_time": r[3] or "",
+                    "title": r[4],
+                    "subtitle": r[5] or "",
+                    "genre": r[6] or "",
+                    "ticket_status": r[7] or "",
+                    "image_url": r[8] or "",
+                    "event_url": r[9],
+                    "ticket_url": r[10] or r[9],
+                    "calendar_status": cal_status,
+                    "calendar_conflicts": cal_conflicts,
                 })
     con.close()
 
     venues = [{"name": k, "count": v} for k, v in sorted(venue_counts.items(), key=lambda x: (-x[1], x[0]))]
-    wishlist_count = sum(1 for m in matches if m["match_tier"] == "wishlist")
+    active_matches = [m for m in matches if m["rsvp_status"] != "hidden"]
+    wishlist_count = sum(1 for m in active_matches if m["match_tier"] == "wishlist")
+    ticket_count = sum(1 for m in active_matches if m["rsvp_status"] == "ticket" or m["calendar_status"] in ("on_calendar", "on_calendar_with_conflict"))
+    interested_count = sum(1 for m in active_matches if m["rsvp_status"] == "interested")
     return {
-        "matched_count": len(matches),
+        "matched_count": len(active_matches),
+        "total_matched": len(matches),
         "all_count": all_count,
         "wishlist_count": wishlist_count,
+        "ticket_count": ticket_count,
+        "interested_count": interested_count,
+        "clash_days": clash_days,
         "venues": venues,
         "updated_at": updated_at,
+        "calendar_synced_at": calendar_synced_at,
         "matches": matches,
-        "all_events": all_events[:250] if include_all else [],
+        "all_events": all_events[:400] if include_all else [],
     }
 
 

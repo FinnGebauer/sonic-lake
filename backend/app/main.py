@@ -93,9 +93,11 @@ class VibeReq(BaseModel):
 
 
 class PushCrateReq(BaseModel):
-    playlist_name: str = "Sonic Lake Discovery Crate"
+    playlist_name: str = "Need to listen"
+    append_existing: bool = True
     full_albums: bool = True
     tracks_per_album: int = 2
+    clear_queue_after: bool = True
     dry_run: bool = False
 
 
@@ -928,65 +930,105 @@ def api_queue() -> dict:
             queued.append(item)
         elif t["status"] == "staged_musicdb":
             staged.append(item)
-    return {"queued": queued, "staged_musicdb": staged}
+    return {
+        "queued": queued,
+        "staged_musicdb": staged,
+        "target_playlist": {
+            "id": state_store.get_kv("need_to_listen_playlist_id"),
+            "name": state_store.get_kv("need_to_listen_playlist_name") or "Need to listen",
+            "url": state_store.get_kv("need_to_listen_playlist_url"),
+        },
+    }
 
 
 @app.post("/api/spotify/push-crate")
 def api_push_crate(req: PushCrateReq) -> dict:
-    """Push currently queued albums to a private Spotify playlist (requires configured Spotify OAuth helper)."""
-    q = api_queue()["queued"]
+    """Append queued full albums to your existing pinned Spotify playlist (e.g. `Need to listen`)
+    with duplicate-track protection, or create a new private playlist when `append_existing=False`."""
+    q_data = api_queue()
+    q = q_data["queued"]
     if not q:
         raise HTTPException(status_code=400, detail="No albums queued for Spotify playlist")
 
-    helper_dir = Path(os.environ.get("MUSICDB_SCRIPTS_DIR", str(Path.home() / ".gemini/config/skills/musicdb/scripts")))
-    if not (helper_dir / "musicdb.py").exists():
-        raise HTTPException(
-            status_code=501,
-            detail="Spotify playlist export requires an OAuth helper (set MUSICDB_SCRIPTS_DIR or run with local MusicDB helper).",
-        )
-    if str(helper_dir) not in sys.path:
-        sys.path.insert(0, str(helper_dir))
-    import musicdb
+    pipelines_dir = str(ROOT / "pipelines")
+    if pipelines_dir not in sys.path:
+        sys.path.insert(0, pipelines_dir)
+    import refresh_forgotten_playlist as rfp  # noqa: E402
 
-    sp = musicdb.SpotifyClient()
+    try:
+        sp = rfp.SpotifyUserAPI()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+
     uris: list[str] = []
     chosen: list[str] = []
+    resolved_keys: list[str] = []
     for item in q:
-        alb = sp.get(f"albums/{item['spotify_id']}") if item.get("spotify_id") else sp.find_album(item["artist"], item.get("year") or 0, album_hint=item["album"])
-        if not alb or "id" not in alb:
+        sp_tracks = sp.find_album_tracks(item["artist"], item["album"], item.get("spotify_id"))
+        if not sp_tracks:
             continue
-        t_items = alb.get("tracks", {}).get("items", [])
-        if req.full_albums:
-            for t in t_items:
-                if t.get("uri"):
-                    uris.append(t["uri"])
-                    chosen.append(f"{item['artist']} — {t['name']}")
-        else:
-            tids = [t["id"] for t in t_items if t.get("id")]
-            full = sp.get("tracks?ids=" + ",".join(tids[:50])).get("tracks", []) if tids else []
-            full = [t for t in full if t]
-            full.sort(key=lambda t: t.get("popularity", 0), reverse=True)
-            for t in full[: req.tracks_per_album]:
-                uris.append(t["uri"])
-                chosen.append(f"{item['artist']} — {t['name']}")
+        picks = sp_tracks if req.full_albums else sp_tracks[: req.tracks_per_album]
+        resolved_keys.append(item["key"])
+        for t in picks:
+            uris.append(t["uri"])
+            chosen.append(f"{item['artist']} — {t['name']}")
 
     if req.dry_run or not uris:
-        return {"dry_run": True, "tracks": chosen, "spotify_url": None}
+        return {"dry_run": True, "tracks": chosen, "spotify_url": None, "album_count": len(resolved_keys)}
 
-    me = sp.get("me", use_user=True)
-    pl = sp.post(
-        f"users/{me['id']}/playlists",
-        {"name": req.playlist_name, "public": False, "description": "Curated via Sonic Lake 4-Tower RecSys"},
-        use_user=True,
-    )
-    if "id" not in pl:
-        raise HTTPException(status_code=502, detail=f"Spotify playlist creation failed: {pl}")
-    for i in range(0, len(uris), 100):
-        sp.post(f"playlists/{pl['id']}/tracks", {"uris": uris[i : i + 100]}, use_user=True)
-    sp_url = pl.get("external_urls", {}).get("spotify", f"https://open.spotify.com/playlist/{pl['id']}")
+    target_id = state_store.get_kv("need_to_listen_playlist_id") if req.append_existing else None
+    target_url = state_store.get_kv("need_to_listen_playlist_url") if req.append_existing else None
 
-    state_store.log_playlist_run(pl["id"], req.playlist_name, sp_url, len(q))
-    return {"dry_run": False, "tracks": chosen, "spotify_url": sp_url, "album_count": len(q)}
+    # Deduplicate against tracks already on the target playlist so re-pushing never duplicates!
+    skipped_dupes = 0
+    if target_id:
+        existing_uris: set[str] = set()
+        offset = 0
+        while True:
+            page = sp.req("GET", f"playlists/{target_id}/tracks", params={"fields": "items(track(uri)),next", "limit": 100, "offset": offset})
+            for row in page.get("items") or []:
+                u = (row.get("track") or {}).get("uri")
+                if u:
+                    existing_uris.add(u)
+            if not page.get("next"):
+                break
+            offset += 100
+        dedup_uris = [u for u in uris if u not in existing_uris]
+        skipped_dupes = len(uris) - len(dedup_uris)
+        for i in range(0, len(dedup_uris), 100):
+            sp.req("POST", f"playlists/{target_id}/tracks", payload={"uris": dedup_uris[i : i + 100]})
+        pl_id = target_id
+        sp_url = target_url or f"https://open.spotify.com/playlist/{pl_id}"
+        appended = True
+        added_tracks = len(dedup_uris)
+    else:
+        me = sp.req("GET", "me")
+        pl = sp.req(
+            "POST",
+            f"users/{me['id']}/playlists",
+            payload={"name": req.playlist_name, "public": False, "description": "Full albums curated via Sonic Lake"},
+        )
+        pl_id = pl["id"]
+        sp_url = (pl.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/playlist/{pl_id}"
+        for i in range(0, len(uris), 100):
+            sp.req("POST", f"playlists/{pl_id}/tracks", payload={"uris": uris[i : i + 100]})
+        appended = False
+        added_tracks = len(uris)
+
+    if req.clear_queue_after:
+        for k in resolved_keys:
+            state_store.set_triage(k, "clear")
+
+    state_store.log_playlist_run(f"crate_{int(time.time())}", req.playlist_name, sp_url, len(resolved_keys))
+    return {
+        "dry_run": False,
+        "appended": appended,
+        "tracks_added": added_tracks,
+        "skipped_dupes": skipped_dupes,
+        "tracks": chosen,
+        "spotify_url": sp_url,
+        "album_count": len(resolved_keys),
+    }
 
 
 @app.post("/api/spotify/forgotten-playlist")

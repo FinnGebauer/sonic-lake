@@ -8,9 +8,10 @@ export default function App() {
   const [tab, setTab] = useState("crate");
   const [galaxyFocusArtist, setGalaxyFocusArtist] = useState(null);
   const [health, setHealth] = useState(null);
-  const [queue, setQueue] = useState({ queued: [], staged_musicdb: [] });
+  const [queue, setQueue] = useState({ queued: [], staged_musicdb: [], target_playlist: null });
   const [showQueue, setShowQueue] = useState(false);
-  const [playlistName, setPlaylistName] = useState("Sonic Lake Discovery Crate");
+  const [appendExisting, setAppendExisting] = useState(true);
+  const [playlistName, setPlaylistName] = useState("Need to listen");
   const [pushStatus, setPushStatus] = useState("");
 
   // Global 30s Audio Preview Player
@@ -88,18 +89,26 @@ export default function App() {
   }
 
   async function pushCrateToSpotify() {
-    setPushStatus("Pushing to Spotify...");
+    setPushStatus(appendExisting ? "Appending full albums to Need to listen..." : "Creating new Spotify playlist...");
     try {
       const res = await fetch("/api/spotify/push-crate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ playlist_name: playlistName, full_albums: true }),
+        body: JSON.stringify({
+          playlist_name: playlistName,
+          append_existing: appendExisting,
+          full_albums: true,
+          clear_queue_after: true,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
         setPushStatus(data.detail || "Failed");
       } else {
-        setPushStatus(`Created! ${data.tracks.length} tracks → ${data.spotify_url}`);
+        const verb = data.appended ? "Appended" : "Created";
+        const dupeNote = data.skipped_dupes ? ` (${data.skipped_dupes} already on playlist)` : "";
+        setPushStatus(`${verb} ${data.album_count} full album(s) (${data.tracks_added} tracks)${dupeNote}!`);
+        refreshMeta();
       }
     } catch (e) {
       setPushStatus("Error pushing playlist");
@@ -221,35 +230,57 @@ export default function App() {
             ))}
           </div>
           <div className="pt-3 border-t border-slate-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px]">
-              <span className="text-slate-400">Target:</span>
-              {["Sonic Lake — Need to Listen", "Sonic Lake Discovery Crate"].map(preset => (
+            <div className="flex items-center justify-between gap-1.5 text-[11px]">
+              <div className="flex items-center gap-1.5">
                 <button
-                  key={preset}
                   type="button"
-                  onClick={() => setPlaylistName(preset)}
+                  onClick={() => {
+                    setAppendExisting(true);
+                    setPlaylistName(queue.target_playlist?.name || "Need to listen");
+                  }}
                   className={`px-2 py-0.5 rounded border transition ${
-                    playlistName === preset
+                    appendExisting
                       ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
                       : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-600"
                   }`}
                 >
-                  {preset.replace("Sonic Lake — ", "").replace("Sonic Lake ", "")}
+                  Append to "{queue.target_playlist?.name || "Need to listen"}"
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppendExisting(false);
+                    setPlaylistName("Sonic Lake Discovery Crate");
+                  }}
+                  className={`px-2 py-0.5 rounded border transition ${
+                    !appendExisting
+                      ? "border-indigo-400 bg-indigo-500/20 text-indigo-200"
+                      : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-600"
+                  }`}
+                >
+                  New Playlist
+                </button>
+              </div>
+              {appendExisting && queue.target_playlist?.url && (
+                <a href={queue.target_playlist.url} target="_blank" rel="noreferrer" className="text-emerald-300 hover:text-emerald-200 font-mono">
+                  Open ↗
+                </a>
+              )}
             </div>
-            <input
-              value={playlistName}
-              onChange={e => setPlaylistName(e.target.value)}
-              className="w-full text-xs px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
-              placeholder="Playlist name..."
-            />
+            {!appendExisting && (
+              <input
+                value={playlistName}
+                onChange={e => setPlaylistName(e.target.value)}
+                className="w-full text-xs px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
+                placeholder="New playlist name..."
+              />
+            )}
             <button
               disabled={queue.queued.length === 0}
               onClick={pushCrateToSpotify}
               className="w-full flex items-center justify-center gap-1.5 text-xs font-medium py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white transition"
             >
-              <Send className="w-3.5 h-3.5" /> Push Full Albums to Spotify
+              <Send className="w-3.5 h-3.5" /> {appendExisting ? `Append Full Albums → ${queue.target_playlist?.name || "Need to listen"}` : "Create New Full-Album Playlist"}
             </button>
             {pushStatus && <p className="text-[11px] text-emerald-300 break-all">{pushStatus}</p>}
           </div>

@@ -148,16 +148,16 @@ export default function ListeningLabView({ onPlay }) {
           </div>
           <div className="space-y-2 text-xs">
             {lab.drift.map(d => (
-              <div key={d.year} className="flex items-center gap-2.5">
-                <span className="w-10 font-mono text-slate-400">{d.year}</span>
-                <div className="flex-1 h-4 rounded bg-slate-900 overflow-hidden">
+              <div key={d.year} className="flex items-center gap-3">
+                <span className="w-10 font-mono text-slate-400 shrink-0 tabular-nums">{d.year}</span>
+                <div className="flex-1 h-3.5 rounded bg-slate-900 overflow-hidden">
                   <div
                     className="h-full bg-gradient-to-r from-indigo-600 to-indigo-400 rounded"
                     style={{ width: `${Math.min(100, (d.plays / 26000) * 100)}%` }}
                   />
                 </div>
-                <span className="w-14 text-right font-mono text-slate-200">{d.plays.toLocaleString()}</span>
-                <span className="w-16 text-right font-mono text-emerald-400">{d.discovery_pct}% new</span>
+                <span className="w-16 text-right font-mono text-slate-200 shrink-0 whitespace-nowrap tabular-nums">{d.plays.toLocaleString()}</span>
+                <span className="w-20 text-right font-mono text-emerald-400 shrink-0 whitespace-nowrap tabular-nums">{d.discovery_pct}% new</span>
               </div>
             ))}
           </div>

@@ -139,12 +139,18 @@ def test_copenhagen_tour_matcher_avoids_single_word_false_positives() -> None:
 
     artists = [
         {"artist_norm": "nothing", "artist": "Nothing", "plays": 101, "musicdb_albums": 1, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 1, "is_unheard_rec": False},
+        {"artist_norm": "madsen", "artist": "Madsen", "plays": 17, "musicdb_albums": 0, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 2, "is_unheard_rec": False},
+        {"artist_norm": "lakes", "artist": "Lakes", "plays": 20, "musicdb_albums": 0, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 2, "is_unheard_rec": False},
+        {"artist_norm": "iron wine", "artist": "Iron & Wine", "plays": 12, "musicdb_albums": 0, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "heard", "priority": 3, "is_unheard_rec": False},
         {"artist_norm": "the kvb", "artist": "The KVB", "plays": 21, "musicdb_albums": 0, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 2, "is_unheard_rec": False},
         {"artist_norm": "hesse kassel", "artist": "Hesse Kassel", "plays": 59, "musicdb_albums": 1, "musicdb_favs": 0, "seen_live": False, "times_seen_live": 0, "ended": False, "match_tier": "wishlist", "priority": 1, "is_unheard_rec": False},
     ]
     events = [
         {"venue": "Loppen", "venue_group": "Loppen", "event_date": "2027-04-16", "title": "DO NOTHING", "subtitle": "", "event_url": "https://loppen.dk/1", "ticket_url": "https://loppen.dk/1"},
         {"venue": "Stengade", "venue_group": "Stengade", "event_date": "2027-01-16", "title": "He Who Saw The Abyss + Nothing Noble", "subtitle": "", "event_url": "https://stengade.dk/1", "ticket_url": "https://stengade.dk/1"},
+        {"venue": "Råhuset", "venue_group": "Råhuset", "event_date": "2027-02-26", "title": "35plus-core: MADSEN & HANSEN / EKS-MÆND", "subtitle": "", "event_url": "https://raahuset.dk/1", "ticket_url": "https://raahuset.dk/1"},
+        {"venue": "DR Koncerthuset", "venue_group": "DR Koncerthuset", "event_date": "2027-10-09", "title": "Lakes & Fires", "subtitle": "", "event_url": "https://dr.dk/1", "ticket_url": "https://dr.dk/1"},
+        {"venue": "Store VEGA", "venue_group": "VEGA", "event_date": "2027-06-19", "title": "Iron & Wine", "subtitle": "", "event_url": "https://vega.dk/1", "ticket_url": "https://vega.dk/1"},
         {"venue": "Drop inn", "venue_group": "Drop inn", "event_date": "2027-01-10", "title": "THE KVB TRIBUTE", "subtitle": "", "event_url": "https://dropinn.dk/1", "ticket_url": "https://dropinn.dk/1"},
         {"venue": "Loppen", "venue_group": "Loppen", "event_date": "2027-03-05", "title": "BLAZE FESTIVAL + THE KVB + WINONA RYDERS", "subtitle": "", "event_url": "https://loppen.dk/2", "ticket_url": "https://loppen.dk/2"},
         {"venue": "ALICE cph", "venue_group": "ALICE cph", "event_date": "2027-03-02", "title": "Hesse Kassel CL", "subtitle": "", "event_url": "https://alicecph.com/1", "ticket_url": "https://alicecph.com/1"},
@@ -152,6 +158,9 @@ def test_copenhagen_tour_matcher_avoids_single_word_false_positives() -> None:
     matched = cph.match_events(events, artists)
     matched_names = [m["matched_artist"] for m in matched]
     assert "Nothing" not in matched_names
+    assert "Madsen" not in matched_names
+    assert "Lakes" not in matched_names
+    assert "Iron & Wine" in matched_names
     assert matched_names.count("The KVB") == 1  # tribute filtered out, real bill matched
     assert "Hesse Kassel" in matched_names
 

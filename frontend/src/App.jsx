@@ -1,15 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Disc3, Compass, GitBranch, Ticket, BarChart3, Play, Pause, Volume2, ListMusic, Send, X, Power } from "lucide-react";
+import { Disc3, Compass, Ticket, BarChart3, Play, Pause, Volume2, ListMusic, Send, X, Power } from "lucide-react";
 import CrateDigger from "./components/CrateDigger.jsx";
 import SonicUniverse from "./components/SonicUniverse.jsx";
 import ConcertsView from "./components/ConcertsView.jsx";
-import SceneLab from "./components/SceneLab.jsx";
 import ListeningLabView from "./components/ListeningLabView.jsx";
 
 export default function App() {
   const [tab, setTab] = useState("discover");
   const [galaxyFocusArtist, setGalaxyFocusArtist] = useState(null);
-  const [sceneFocusArtist, setSceneFocusArtist] = useState(null);
   const [health, setHealth] = useState(null);
   const [concertBadge, setConcertBadge] = useState(null);
   const [queue, setQueue] = useState({ queued: [], staged_musicdb: [], target_playlist: null });
@@ -125,7 +123,6 @@ export default function App() {
     { id: "discover", label: "Discover", icon: Disc3 },
     { id: "galaxy", label: "Galaxy", icon: Compass },
     { id: "concerts", label: "Concerts", icon: Ticket, badge: concertBadge },
-    { id: "scenealogy", label: "Scenealogy", icon: GitBranch },
     { id: "lab", label: "Lab", icon: BarChart3 },
   ];
 
@@ -210,26 +207,7 @@ export default function App() {
             onFocused={() => setGalaxyFocusArtist(null)}
           />
         )}
-        {tab === "concerts" && (
-          <ConcertsView
-            onOpenScenealogy={artistName => {
-              setSceneFocusArtist(artistName);
-              setTab("scenealogy");
-            }}
-          />
-        )}
-        {tab === "scenealogy" && (
-          <SceneLab
-            onPlay={playAlbum}
-            onTriage={triageAlbum}
-            focusArtist={sceneFocusArtist}
-            onFocused={() => setSceneFocusArtist(null)}
-            onOpenInGalaxy={artistName => {
-              setGalaxyFocusArtist(artistName);
-              setTab("galaxy");
-            }}
-          />
-        )}
+        {tab === "concerts" && <ConcertsView />}
         {tab === "lab" && <ListeningLabView onPlay={playAlbum} />}
       </main>
 

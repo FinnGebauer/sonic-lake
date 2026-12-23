@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import sys
 import threading
@@ -1250,25 +1251,37 @@ def api_copenhagen_tours(
                 "evening_conflict": bool(gr[8]),
             })
 
-    def _calendar_info(ev_date: str, artist_norm: str) -> tuple[str, list[dict], dict | None]:
+    NON_BLOCKING_ALLDAY_RE = re.compile(
+        r"\b(geburtstag|birthday|b-?day|fødselsdag|grundlovsdag|holiday|feiertag|helligdag|"
+        r"anniversary|jahrestag|mors dag|fars dag|valentine|halloween|juleaften|nytår|påske|pinse)\b",
+        re.I,
+    )
+
+    def _calendar_info(ev_date: str, artist_norm: str) -> tuple[str, list[dict], list[dict], dict | None]:
         if not gcal_pq.exists() or not ev_date:
-            return "unknown", [], None
+            return "unknown", [], [], None
         slots = [s for s in gcal_by_date.get(ev_date, []) if s["evening_conflict"]]
         if not slots:
-            return "free", [], None
+            return "free", [], [], None
         on_cal = None
         conflicts: list[dict] = []
+        notes: list[dict] = []
         for s in slots:
             tn = s["title_norm"]
             if artist_norm and len(artist_norm) >= 3 and (artist_norm == tn or f" {artist_norm} " in f" {tn} "):
                 on_cal = s
+            elif s["all_day"] and NON_BLOCKING_ALLDAY_RE.search(s["title"]):
+                # Birthdays / public holidays are FYI notes, NEVER concert blockers!
+                notes.append(s)
             else:
                 conflicts.append(s)
         if on_cal and not conflicts:
-            return "on_calendar", [], on_cal
+            return "on_calendar", [], notes, on_cal
         if on_cal and conflicts:
-            return "on_calendar_with_conflict", conflicts, on_cal
-        return "conflict", conflicts, None
+            return "on_calendar_with_conflict", conflicts, notes, on_cal
+        if conflicts:
+            return "conflict", conflicts, notes, None
+        return "free", [], notes, None
 
     matches: list[dict] = []
     updated_at = None
@@ -1290,7 +1303,7 @@ def api_copenhagen_tours(
             sid = r[0]
             ev_date = r[3] or ""
             anorm = r[12] or ""
-            cal_status, cal_conflicts, cal_match = _calendar_info(ev_date, anorm)
+            cal_status, cal_conflicts, cal_notes, cal_match = _calendar_info(ev_date, anorm)
             matches.append({
                 "show_id": sid,
                 "venue": r[1],
@@ -1316,6 +1329,7 @@ def api_copenhagen_tours(
                 "rsvp_status": rsvp_map.get(sid),
                 "calendar_status": cal_status,
                 "calendar_conflicts": cal_conflicts,
+                "calendar_notes": cal_notes,
                 "calendar_match": cal_match,
                 "same_night_clashes": [],
             })
@@ -1365,7 +1379,7 @@ def api_copenhagen_tours(
                 if venue and vg.lower() != venue.lower() and (r[0] or "").lower() != venue.lower():
                     continue
                 ev_date = r[2] or ""
-                cal_status, cal_conflicts, _ = _calendar_info(ev_date, "")
+                cal_status, cal_conflicts, cal_notes, _ = _calendar_info(ev_date, "")
                 all_events.append({
                     "venue": r[0],
                     "venue_group": vg,
@@ -1380,6 +1394,7 @@ def api_copenhagen_tours(
                     "ticket_url": r[10] or r[9],
                     "calendar_status": cal_status,
                     "calendar_conflicts": cal_conflicts,
+                    "calendar_notes": cal_notes,
                 })
     con.close()
 

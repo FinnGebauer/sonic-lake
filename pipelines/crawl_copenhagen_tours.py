@@ -96,7 +96,8 @@ TRAIL_COUNTRY_RE = re.compile(
 )
 TRIBUTE_RE = re.compile(
     r"\b(tribute|hyldest|hyldestkoncert|på sporet af|music of|the music of|cover band|symphonic|"
-    r"plays the|celebrating the|jam band|experience|revival|memorial|in concert:)\b",
+    r"plays the|celebrating the|jam band|experience|revival|memorial|in concert:|rumours of|"
+    r"a pink floyd show|50th anniversary)\b",
     re.I,
 )
 
@@ -128,19 +129,25 @@ def make_show_id(venue_group: str, event_date: str, artist_norm: str) -> str:
 
 
 def split_bill_segments(title: str, support: str = "") -> list[str]:
-    """Split a concert bill like 'GILLA BAND (IE) + MAKESHIFT ART BAR (UK)' into normalized artist segments."""
-    raw = f"{title} + {support}" if support else title
+    """Split a concert bill like 'GILLA BAND (IE) + MAKESHIFT ART BAR (UK)' into normalized artist segments.
+
+    NOTE: Deliberately does NOT split on `&` or `and` so duo/band names like
+    'Madsen & Hansen', 'Lakes & Fires', or 'Iron & Wine' stay intact!
+    Also strips Preparty/Afterparty DJ mentions from support strings.
+    """
+    clean_sup = re.sub(r"\b(?:preparty|afterparty|natfest|dj(?:\s+set)?)\s*:[^+|/]*", " ", support or "", flags=re.I)
+    raw = f"{title} + {clean_sup}" if clean_sup.strip() else title
     cleaned = re.sub(
         r"\b(SOLD OUT|UDSOLGT|FÅ BILLETTER!?|FEW TICKETS|EXTRA|EKSTRAKONCERT|EKSTRA|WAITING LIST|NEW DATE:?|"
         r"FREE ENTRY|ALBUM RELEASE|EP RELEASE|RELEASEKONCERT|PRESENTS:?|SPECIAL GUESTS?:?|"
-        r"SUPPORT:?|AFTERPARTY:?|NATFEST:?|DJ:?|LIVE:?|ADVISORY|ÅBNINGSKONCERT:?)\b",
+        r"SUPPORT:?|AFTERPARTY:?|PREPARTY:?|NATFEST:?|DJ:?|LIVE:?|ADVISORY|ÅBNINGSKONCERT:?)\b",
         " ",
         raw,
         flags=re.I,
     )
     cleaned = COUNTRY_TAG_RE.sub(" ", cleaned)
     cleaned = TRAIL_COUNTRY_RE.sub(" ", cleaned)
-    parts = re.split(r"\s*(?:\+|//|/|&|\band\b|\bw/\b|\bwith\b|\bfeat\.?\b|\bft\.?\b|—|–|\||,|;|:)\s*", cleaned)
+    parts = re.split(r"\s*(?:\+|//|/|\bw/\b|\bwith\b|\bfeat\.?\b|\bft\.?\b|—|–|\||,|;|:)\s*", cleaned)
     segs: list[str] = []
     for p in parts:
         pn = norm_text(p)

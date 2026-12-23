@@ -33,6 +33,11 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Added persistent concert RSVP statuses (`Ticket`, `Interested`, `Can't Go`, `Hide`) in `data/user_state.sqlite` (`POST /api/concerts/rsvp` + JSON backup).
   - Cleaned up the UI from 3 crowded tabs into **5 focused views**: **`Discover`** · **`Galaxy`** · **`Concerts`** · **`Scenealogy`** · **`Lab`**.
   - Scheduled **Friday 10:00 CPH Label Radar** and expanded **Sunday 09:00 CPH** automation to refresh Forgotten Obsessions, Copenhagen Concerts, and Google Calendar conflicts together.
+- [x] **My Concert Calendar + Tighter 4-Tab Nav + Parser/Birthday Fixes** *(v1.5)*
+  - Split **Concerts** into **`My Concert Calendar`** (shows marked `Ticket` or auto-detected on Google Calendar move cleanly here with days-away countdowns, month summary strip, and optional `⭐ Interested` tentative overlay) vs **`Show Radar`** (un-ticketed discovery inbox).
+  - Removed `&`/`and` bill splitting & Preparty/Afterparty DJ noise + extra tribute patterns (`Madsen & Hansen`, `Lakes & Fires`, `Rumours of Fleetwood Mac`, `Preparty: Talons` eliminated).
+  - Reclassified all-day birthdays & public holidays (e.g. `Geburtstag Patrick`, `Grundlovsdag`) as quiet FYI notes instead of blocking red calendar conflicts.
+  - Trimmed main nav to 4 high-utility tabs (**`Discover` · `Galaxy` · `Concerts` · `Lab`**), retiring Scenealogy from the main UI while keeping Scene Graph PPR + Studio Producers powering Crate Digger under the hood.
 
 ---
 

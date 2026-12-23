@@ -34,12 +34,14 @@ export default function CrateDigger({ onPlay, onTriage, currentMonthPlaylist, on
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           spotify_album_id: it.spotify_album_id,
+          canonical_album_key: it.canonical_album_key,
           artist: it.artist,
           album: it.album,
         }),
       });
       if (res.ok) {
         setAddedToMonth(prev => new Set([...prev, it.canonical_album_key]));
+        setRadarData(prev => prev ? { ...prev, items: prev.items.filter(x => x.canonical_album_key !== it.canonical_album_key) } : prev);
         if (onPlaylistMutated) onPlaylistMutated();
       }
     } finally {
@@ -113,7 +115,7 @@ export default function CrateDigger({ onPlay, onTriage, currentMonthPlaylist, on
 
   async function handleAction(item, status) {
     await onTriage(item.canonical_album_key, status, item.artist, item.album);
-    if (status === "heard" || status === "dismissed") {
+    if (status === "heard" || status === "dismissed" || status === "queued") {
       setItems(prev => prev.filter(x => x.canonical_album_key !== item.canonical_album_key));
       setRadarData(prev => prev ? { ...prev, items: prev.items.filter(x => x.canonical_album_key !== item.canonical_album_key) } : prev);
     } else {

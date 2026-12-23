@@ -84,7 +84,7 @@ def _startup() -> None:
 
 class TriageReq(BaseModel):
     canonical_album_key: str
-    status: Literal["queued", "heard", "dismissed", "staged_musicdb", "clear"]
+    status: Literal["queued", "heard", "dismissed", "staged_musicdb", "sent_to_spotify", "clear"]
     artist: str | None = None
     album: str | None = None
 
@@ -121,6 +121,7 @@ class CreatePlaylistReq(BaseModel):
 
 class AddAlbumReq(BaseModel):
     spotify_album_id: str | None = None
+    canonical_album_key: str | None = None
     artist: str = ""
     album: str = ""
 
@@ -194,14 +195,14 @@ def api_recommendations(
     towers = get_towers()
     triage = get_triage_map()
 
-    # Request extra candidates so filtering out heard/dismissed still returns `top` items
+    # Request extra candidates so filtering out queued/sent_to_spotify/heard/dismissed still returns `top` items
     recs = ranker.recommend_unheard(
         con,
         towers,
         era=era,
         brand_new_artists=brand_new_artists,
         max_pop=max_pop,
-        top_k=top + 25,
+        top_k=min(300, top + len(triage) + 25),
         max_per_artist=1,
         seed_query=seed,
         pool=pool,
@@ -218,7 +219,7 @@ def api_recommendations(
     filtered = []
     for r in recs:
         st = triage.get(r["canonical_album_key"])
-        if st in ("heard", "dismissed"):
+        if st in ("queued", "sent_to_spotify", "heard", "dismissed"):
             continue
         r["triage_status"] = st
         r["deezer_album_id"] = dz_map.get(r["canonical_album_key"])
@@ -1077,7 +1078,9 @@ def api_push_crate(req: PushCrateReq) -> dict:
 
     if req.clear_queue_after:
         for k in resolved_keys:
-            state_store.set_triage(k, "clear")
+            # Mark permanently as sent_to_spotify (not dismissed!) so it leaves the active
+            # queue AND never resurfaces in Discover / New Releases / Missed-by-Favs.
+            state_store.set_triage(k, "sent_to_spotify")
 
     state_store.log_playlist_run(f"crate_{int(time.time())}", req.playlist_name, sp_url, len(resolved_keys))
     return {
@@ -1158,7 +1161,7 @@ def api_label_radar(
     for r in rows:
         key = r[0]
         st = triage.get(key)
-        if st == "dismissed":
+        if st in ("dismissed", "queued", "sent_to_spotify"):
             continue
         is_unheard = bool(r[14]) and st != "heard"
         art_plays = int(r[17] or 0)
@@ -1710,6 +1713,12 @@ def api_spotify_playlist_add_album(playlist_id: str, req: AddAlbumReq) -> dict:
         raise HTTPException(status_code=404, detail="Could not resolve Spotify tracks for this album")
     uris = [t["uri"] for t in tracks]
     added, skipped = _append_album_tracks_dedup(sp, playlist_id, uris)
+    # Mark album as sent_to_spotify so it never resurfaces in Discover / New Releases
+    ckey = req.canonical_album_key
+    if not ckey and req.artist and req.album:
+        ckey = ranker.make_canonical_key(req.artist, req.album) if hasattr(ranker, "make_canonical_key") else f"{ranker.norm_text(req.artist)}::{ranker.norm_text(req.album)}"
+    if ckey:
+        state_store.set_triage(ckey, "sent_to_spotify", req.artist or None, req.album or None)
     _PLAYLISTS_CACHE = None
     return {
         "ok": True,
@@ -1894,7 +1903,7 @@ def api_rediscovery() -> dict:
     for r in missed_rows:
         k = r[0]
         st = triage.get(k)
-        if st in ("heard", "dismissed"):
+        if st in ("heard", "dismissed", "queued", "sent_to_spotify"):
             continue
         anorm = r[3]
         if seen_missed_art.get(anorm, 0) >= 2:

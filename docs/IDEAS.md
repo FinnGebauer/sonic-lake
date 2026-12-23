@@ -47,6 +47,8 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
 
 ## High-Priority Next Picks
 
+- [ ] **Visual Theme & Identity Exploration** *(tracked in GitHub Issue #2)*
+  - 4 distinct visual directions beyond standard dark Tailwind: **Hi-Fi Listening Bar (Warm Analog Vinyl)**, **Indie Record Store Zine (Swiss Editorial / Paper)**, **Nocturnal Observatory (Deep Space Cartography)**, and **Nordic Audio Hardware (Studio Console)** — powered by CSS custom properties for an optional live theme switcher.
 - [ ] **Optional Full-30s Multi-Window CLAP Re-Pass (`--full-30s --reset`)**
   - Overnight M1 MPS pass encoding all three 10-second windows per 30-second preview (3× acoustic context per track).
 - [ ] **Bandcamp Direct Label RSS Feed Extension**

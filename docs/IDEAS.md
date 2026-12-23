@@ -70,3 +70,5 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - 1-click **"Send to MusicDB"** button in the Spotify Cockpit to push full-album favorites straight into your MusicDB Google Sheet with year, label, tracks, country, and Spotify popularity pre-filled.
 - [ ] **Post-Gig Rating → Auto-Update Live Wishlist**
   - After a booked show in **My Concert Calendar** passes, prompt a quick `1–10` concert rating and automatically mark the artist **Seen Live ✓** in your Live Wishlist.
+- [ ] **Smart Release-Month vs. Current-Month Routing on New Releases**
+  - Clarify/customize the quick-add button in **New Releases** (currently always appends to today's active monthly playlist, e.g. `November & Rest 2026`): show the exact playlist name on the button (`+ Jan 27`) and optionally let older-month drops route to **Current Month** (more likely to spin), **Release Month** (strict chronological archive), or **`Need to listen`**.

@@ -57,3 +57,16 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Optional button when marking a show `🎟️ Ticket` to create the calendar hold directly on `Finn's calendar`.
 - [ ] **Expand Live Tour Alerting to Additional Cities (e.g. Berlin / Aarhus / Malmö)**
   - Add optional city tabs alongside Copenhagen when traveling.
+
+---
+
+## Personalized Cockpit & Discovery Tuning Ideas
+
+- [ ] **Auto-Clean `Need to listen` via ListenBrainz Graduation**
+  - Flag (or 1-click remove) any album sitting in `Need to listen` once you've played `>= 60%` of its tracks on ListenBrainz, keeping your backlog playlist lean automatically.
+- [ ] **Steering & Fine-Tuning Discovery (`More Like This` + Positive Rocchio + Pop Floor)**
+  - Feed `sent_to_spotify` / high-play kept albums as a positive Rocchio pull, add a 1-click **`More like this`** seed action on Discover cards, and add an optional **Min Popularity / Language** control to dial deep-cut weirdness up or down.
+- [ ] **`Best of 2027` → MusicDB Google Sheet Bridge**
+  - 1-click **"Send to MusicDB"** button in the Spotify Cockpit to push full-album favorites straight into your MusicDB Google Sheet with year, label, tracks, country, and Spotify popularity pre-filled.
+- [ ] **Post-Gig Rating → Auto-Update Live Wishlist**
+  - After a booked show in **My Concert Calendar** passes, prompt a quick `1–10` concert rating and automatically mark the artist **Seen Live ✓** in your Live Wishlist.

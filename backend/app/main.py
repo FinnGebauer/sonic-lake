@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 import signal
@@ -54,6 +55,7 @@ _CLAP_MODEL = None
 _CLAP_PROC = None
 _CLAP_DEVICE = None
 _PREVIEW_CACHE: dict[int, tuple[float, list[dict]]] = {}  # deezer_album_id -> (expires_at, tracks)
+_PLAYLISTS_CACHE: tuple[float, dict] | None = None  # (expires_at, payload)
 
 
 def get_con() -> duckdb.DuckDBPyConnection:
@@ -103,11 +105,35 @@ class VibeReq(BaseModel):
 
 class PushCrateReq(BaseModel):
     playlist_name: str = "Need to listen"
+    target_playlist_id: str | None = None
     append_existing: bool = True
     full_albums: bool = True
     tracks_per_album: int = 2
     clear_queue_after: bool = True
     dry_run: bool = False
+
+
+class CreatePlaylistReq(BaseModel):
+    name: str
+    description: str = "Curated full albums via Sonic Lake"
+    public: bool = False
+
+
+class AddAlbumReq(BaseModel):
+    spotify_album_id: str | None = None
+    artist: str = ""
+    album: str = ""
+
+
+class RemoveAlbumReq(BaseModel):
+    track_uris: list[str]
+
+
+class PromoteAlbumReq(BaseModel):
+    spotify_album_id: str | None = None
+    target_playlist_id: str
+    artist: str = ""
+    album: str = ""
 
 
 class ForgottenPlaylistReq(BaseModel):
@@ -1006,8 +1032,12 @@ def api_push_crate(req: PushCrateReq) -> dict:
     if req.dry_run or not uris:
         return {"dry_run": True, "tracks": chosen, "spotify_url": None, "album_count": len(resolved_keys)}
 
-    target_id = state_store.get_kv("need_to_listen_playlist_id") if req.append_existing else None
-    target_url = state_store.get_kv("need_to_listen_playlist_url") if req.append_existing else None
+    target_id = req.target_playlist_id or (state_store.get_kv("need_to_listen_playlist_id") if req.append_existing else None)
+    target_url = (
+        f"https://open.spotify.com/playlist/{req.target_playlist_id}"
+        if req.target_playlist_id
+        else (state_store.get_kv("need_to_listen_playlist_url") if req.append_existing else None)
+    )
 
     # Deduplicate against tracks already on the target playlist so re-pushing never duplicates!
     skipped_dupes = 0
@@ -1089,24 +1119,28 @@ def api_forgotten_playlist(req: ForgottenPlaylistReq) -> dict:
 def api_label_radar(
     unheard_only: bool = Query(True),
     known_artists_only: bool = Query(False),
+    source: str = Query("all"),  # 'all' | 'artist' | 'label'
     label: str | None = Query(None),
-    limit: int = Query(80, ge=1, le=200),
+    limit: int = Query(100, ge=1, le=250),
 ) -> dict:
-    """Fresh studio album drops from your favorite indie labels (2026-2027 rolling window)."""
+    """New Releases Radar: studio album drops from your favorite artists + 28 watched indie labels."""
     lr_pq = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
     if not lr_pq.exists():
         return {
             "count": 0, "total": 0, "unheard_count": 0, "known_artist_count": 0,
+            "artist_count": 0, "label_count": 0,
             "labels": [], "updated_at": None, "items": [],
         }
     triage = get_triage_map()
     con = get_con()
+    cols = {r[0] for r in con.execute(f"describe select * from read_parquet('{lr_pq}')").fetchall()}
+    src_expr = "source_kind" if "source_kind" in cols else "'label' as source_kind"
     rows = con.execute(
         f"""
         select canonical_album_key, artist, album, watched_label, spotify_label,
                label_musicdb_count, release_date, release_year, total_tracks, popularity,
                spotify_album_id, spotify_url, cover_url, deezer_album_id,
-               is_unheard, in_musicdb, album_plays, artist_plays, crawled_at
+               is_unheard, in_musicdb, album_plays, artist_plays, crawled_at, {src_expr}
         from read_parquet('{lr_pq}')
         order by release_date desc, artist_plays desc, popularity desc
         """
@@ -1117,6 +1151,8 @@ def api_label_radar(
     updated_at = rows[0][18] if rows else None
     unheard_total = 0
     known_art_total = 0
+    artist_feed_total = 0
+    label_feed_total = 0
     items: list[dict] = []
 
     for r in rows:
@@ -1126,17 +1162,28 @@ def api_label_radar(
             continue
         is_unheard = bool(r[14]) and st != "heard"
         art_plays = int(r[17] or 0)
+        skind = r[19] or "label"
         if is_unheard:
             unheard_total += 1
             if art_plays > 0:
                 known_art_total += 1
+        if not unheard_only or is_unheard:
+            if skind in ("artist", "both"):
+                artist_feed_total += 1
+            if skind in ("label", "both"):
+                label_feed_total += 1
+
         wlbl = r[3] or r[4] or ""
-        if (not unheard_only or is_unheard) and (not known_artists_only or art_plays > 0):
-            label_counts[wlbl] = label_counts.get(wlbl, 0) + 1
         if unheard_only and not is_unheard:
             continue
         if known_artists_only and art_plays <= 0:
             continue
+        if source == "artist" and skind not in ("artist", "both"):
+            continue
+        if source == "label" and skind not in ("label", "both"):
+            continue
+        if wlbl and (skind in ("label", "both")):
+            label_counts[wlbl] = label_counts.get(wlbl, 0) + 1
         if label and wlbl.lower() != label.lower():
             continue
         if len(items) < limit:
@@ -1144,6 +1191,7 @@ def api_label_radar(
                 "canonical_album_key": key,
                 "artist": r[1],
                 "album": r[2],
+                "source_kind": skind,
                 "watched_label": wlbl,
                 "spotify_label": r[4],
                 "label_musicdb_count": int(r[5] or 0),
@@ -1171,6 +1219,8 @@ def api_label_radar(
         "total": len(rows),
         "unheard_count": unheard_total,
         "known_artist_count": known_art_total,
+        "artist_count": artist_feed_total,
+        "label_count": label_feed_total,
         "labels": labels_sorted,
         "updated_at": updated_at,
         "items": items,
@@ -1432,6 +1482,448 @@ def api_copenhagen_tours_refresh() -> dict:
         return {"ok": True, "all_count": len(events), "matched_count": len(matches)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Copenhagen tours refresh failed: {exc}") from exc
+
+
+# -------------------- Spotify Full-Album Cockpit (v2.0) --------------------
+
+_GERMAN_MONTHS = [
+    "Januar", "Februar", "März", "April", "Mai", "Juni",
+    "Juli", "August", "September", "Oktober", "November", "Dezember",
+]
+
+
+def _get_spotify_user():
+    pipelines_dir = str(ROOT / "pipelines")
+    if pipelines_dir not in sys.path:
+        sys.path.insert(0, pipelines_dir)
+    import refresh_forgotten_playlist as rfp  # noqa: E402
+
+    try:
+        return rfp.SpotifyUserAPI()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+
+
+def _append_album_tracks_dedup(sp, playlist_id: str, uris: list[str]) -> tuple[int, int]:
+    """Append track URIs to `playlist_id`, skipping tracks already present."""
+    existing: set[str] = set()
+    offset = 0
+    while True:
+        page = sp.req(
+            "GET",
+            f"playlists/{playlist_id}/tracks",
+            params={"fields": "items(track(uri)),next", "limit": 100, "offset": offset},
+        )
+        for row in page.get("items") or []:
+            u = (row.get("track") or {}).get("uri")
+            if u:
+                existing.add(u)
+        if not page.get("next"):
+            break
+        offset += 100
+    dedup = [u for u in uris if u not in existing]
+    for i in range(0, len(dedup), 100):
+        sp.req("POST", f"playlists/{playlist_id}/tracks", payload={"uris": dedup[i : i + 100]})
+    return len(dedup), len(uris) - len(dedup)
+
+
+@app.get("/api/spotify/playlists")
+def api_spotify_playlists(refresh: bool = Query(False)) -> dict:
+    """List owned Spotify playlists and smart-pin Current Month, Need to listen, and Best of <year>."""
+    global _PLAYLISTS_CACHE
+    now = time.time()
+    if not refresh and _PLAYLISTS_CACHE and _PLAYLISTS_CACHE[0] > now:
+        return _PLAYLISTS_CACHE[1]
+
+    sp = _get_spotify_user()
+    me = sp.req("GET", "me")
+    uid = me["id"]
+
+    owned: list[dict] = []
+    offset = 0
+    while offset < 150:
+        page = sp.req("GET", "me/playlists", params={"limit": 50, "offset": offset})
+        items = page.get("items") or []
+        for p in items:
+            if not p or (p.get("owner") or {}).get("id") != uid:
+                continue
+            owned.append({
+                "id": p["id"],
+                "name": p["name"],
+                "tracks_total": int((p.get("tracks") or {}).get("total") or 0),
+                "url": (p.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/playlist/{p['id']}",
+                "public": bool(p.get("public")),
+            })
+        if not page.get("next") or len(items) < 50:
+            break
+        offset += 50
+
+    today = datetime.date.today()
+    cur_yr = today.year
+    cur_mon_de = _GERMAN_MONTHS[today.month - 1]
+    next_month_date = (today.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+    next_mon_de = _GERMAN_MONTHS[next_month_date.month - 1]
+
+    ntl_id = state_store.get_kv("need_to_listen_playlist_id")
+    need_to_listen = next((p for p in owned if p["id"] == ntl_id), None) or next(
+        (p for p in owned if p["name"].strip().lower() == "need to listen"), None
+    )
+
+    # Find current month playlist (exact e.g. 'Januar 2027', or 'November & Rest 2026' in Dec, or latest monthly of current year)
+    month_tokens = [m.lower() for m in _GERMAN_MONTHS] + ["march", "may", "october", "december", "nov"]
+    def _is_month_pl(p: dict, yr: int) -> bool:
+        nl = p["name"].lower()
+        return str(yr) in nl and any(mt in nl for mt in month_tokens)
+
+    current_month = next((p for p in owned if f"{cur_mon_de.lower()} {cur_yr}" in p["name"].lower()), None)
+    if not current_month and today.month == 12:
+        current_month = next((p for p in owned if str(cur_yr) in p["name"] and ("november" in p["name"].lower() or "nov" in p["name"].lower())), None)
+    if not current_month:
+        current_month = next((p for p in owned if _is_month_pl(p, cur_yr)), None)
+
+    best_of = next((p for p in owned if p["name"].strip().lower() == f"best of {cur_yr}"), None) or next(
+        (p for p in owned if p["name"].strip().lower().startswith(f"best of {cur_yr}")), None
+    )
+
+    # Smart 1-click creation suggestions (e.g. 'Januar 2027' or 'Best of 2027' if not created yet!)
+    owned_names_low = {p["name"].strip().lower() for p in owned}
+    suggested_create: list[dict] = []
+    cur_mon_name = f"{cur_mon_de} {cur_yr}"
+    next_mon_name = f"{next_mon_de} {next_month_date.year}"
+    if cur_mon_name.lower() not in owned_names_low and today.month != 12:
+        suggested_create.append({"name": cur_mon_name, "kind": "month"})
+    if today.day >= 20 and next_mon_name.lower() not in owned_names_low:
+        suggested_create.append({"name": next_mon_name, "kind": "month"})
+    best_next_name = f"Best of {next_month_date.year}"
+    if best_next_name.lower() not in owned_names_low and (today.month == 12 and today.day >= 20 or next_month_date.year == cur_yr):
+        suggested_create.append({"name": best_next_name, "kind": "best_of"})
+
+    payload = {
+        "pinned": {
+            "current_month": current_month,
+            "need_to_listen": need_to_listen,
+            "best_of": best_of,
+        },
+        "suggested_create": suggested_create,
+        "playlists": owned,
+    }
+    _PLAYLISTS_CACHE = (now + 120.0, payload)
+    return payload
+
+
+@app.post("/api/spotify/playlists/create")
+def api_spotify_create_playlist(req: CreatePlaylistReq) -> dict:
+    """Create a new private Spotify playlist (e.g. 'Januar 2027' or 'Best of 2027')."""
+    global _PLAYLISTS_CACHE
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Playlist name required")
+    sp = _get_spotify_user()
+    me = sp.req("GET", "me")
+    pl = sp.req(
+        "POST",
+        f"users/{me['id']}/playlists",
+        payload={"name": name, "public": req.public, "description": req.description},
+    )
+    _PLAYLISTS_CACHE = None
+    return {
+        "ok": True,
+        "playlist": {
+            "id": pl["id"],
+            "name": pl["name"],
+            "tracks_total": 0,
+            "url": (pl.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/playlist/{pl['id']}",
+        },
+    }
+
+
+@app.get("/api/spotify/playlist/{playlist_id}/albums")
+def api_spotify_playlist_albums(playlist_id: str) -> dict:
+    """Inspect a Spotify playlist grouped cleanly by FULL ALBUM instead of hundreds of scattered tracks."""
+    sp = _get_spotify_user()
+    albums_order: list[str] = []
+    albums_map: dict[str, dict] = {}
+    total_tracks = 0
+    offset = 0
+
+    while offset < 1200:
+        page = sp.req(
+            "GET",
+            f"playlists/{playlist_id}/tracks",
+            params={
+                "fields": "items(added_at,track(uri,name,album(id,name,release_date,total_tracks,images,artists,external_urls))),next",
+                "limit": 100,
+                "offset": offset,
+            },
+        )
+        items = page.get("items") or []
+        for row in items:
+            trk = row.get("track") or {}
+            uri = trk.get("uri")
+            alb = trk.get("album") or {}
+            aid = alb.get("id")
+            if not uri or not aid:
+                continue
+            total_tracks += 1
+            if aid not in albums_map:
+                arts = alb.get("artists") or []
+                artist = arts[0].get("name") if arts else "Unknown"
+                imgs = alb.get("images") or []
+                rdate = alb.get("release_date") or ""
+                albums_order.append(aid)
+                albums_map[aid] = {
+                    "spotify_album_id": aid,
+                    "artist": artist,
+                    "album": alb.get("name") or "",
+                    "year": rdate[:4] if len(rdate) >= 4 else "",
+                    "release_date": rdate,
+                    "album_total_tracks": int(alb.get("total_tracks") or 0),
+                    "cover_url": imgs[-1]["url"] if len(imgs) > 1 else (imgs[0]["url"] if imgs else ""),
+                    "spotify_url": (alb.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/album/{aid}",
+                    "added_at": (row.get("added_at") or "")[:10],
+                    "track_count": 0,
+                    "track_uris": [],
+                }
+            albums_map[aid]["track_count"] += 1
+            albums_map[aid]["track_uris"].append(uri)
+        if not page.get("next") or len(items) < 100:
+            break
+        offset += 100
+
+    # Show most recently added albums first so newly dropped records are right at the top
+    albums = [albums_map[aid] for aid in reversed(albums_order)]
+    return {
+        "playlist_id": playlist_id,
+        "total_tracks": total_tracks,
+        "album_count": len(albums),
+        "albums": albums,
+    }
+
+
+@app.post("/api/spotify/playlist/{playlist_id}/add-album")
+def api_spotify_playlist_add_album(playlist_id: str, req: AddAlbumReq) -> dict:
+    """Append ONE full studio album in tracklist order to any owned Spotify playlist (duplicate-safe)."""
+    global _PLAYLISTS_CACHE
+    sp = _get_spotify_user()
+    tracks = sp.find_album_tracks(req.artist, req.album, req.spotify_album_id)
+    if not tracks:
+        raise HTTPException(status_code=404, detail="Could not resolve Spotify tracks for this album")
+    uris = [t["uri"] for t in tracks]
+    added, skipped = _append_album_tracks_dedup(sp, playlist_id, uris)
+    _PLAYLISTS_CACHE = None
+    return {
+        "ok": True,
+        "playlist_id": playlist_id,
+        "tracks_added": added,
+        "skipped_dupes": skipped,
+        "spotify_url": f"https://open.spotify.com/playlist/{playlist_id}",
+    }
+
+
+@app.post("/api/spotify/playlist/{playlist_id}/remove-album")
+def api_spotify_playlist_remove_album(playlist_id: str, req: RemoveAlbumReq) -> dict:
+    """Remove ALL tracks of an album from a Spotify playlist in one click."""
+    global _PLAYLISTS_CACHE
+    uris = [u for u in req.track_uris if u]
+    if not uris:
+        raise HTTPException(status_code=400, detail="No track URIs provided")
+    sp = _get_spotify_user()
+    for i in range(0, len(uris), 100):
+        chunk = [{"uri": u} for u in uris[i : i + 100]]
+        sp.req("DELETE", f"playlists/{playlist_id}/tracks", payload={"tracks": chunk})
+    _PLAYLISTS_CACHE = None
+    return {"ok": True, "playlist_id": playlist_id, "removed_tracks": len(uris)}
+
+
+@app.post("/api/spotify/playlist/promote-album")
+def api_spotify_promote_album(req: PromoteAlbumReq) -> dict:
+    """Copy a full album (e.g. from a monthly playlist) into Best of <year> (duplicate-safe)."""
+    return api_spotify_playlist_add_album(
+        req.target_playlist_id,
+        AddAlbumReq(spotify_album_id=req.spotify_album_id, artist=req.artist, album=req.album),
+    )
+
+
+@app.get("/api/spotify/search-albums")
+def api_spotify_search_albums(q: str = Query(..., min_length=2)) -> dict:
+    """Live Spotify album search for instant full-album routing from Sonic Lake (⌘K / Quick Add)."""
+    sp = _get_spotify_user()
+    res = sp.req("GET", "search", params={"q": q.strip(), "type": "album", "market": "US", "limit": 12})
+    items = (res.get("albums") or {}).get("items") or []
+    out: list[dict] = []
+    for alb in items:
+        if not alb:
+            continue
+        arts = alb.get("artists") or []
+        imgs = alb.get("images") or []
+        rdate = alb.get("release_date") or ""
+        out.append({
+            "spotify_album_id": alb["id"],
+            "artist": arts[0].get("name") if arts else "Unknown",
+            "album": alb.get("name") or "",
+            "album_type": alb.get("album_type") or "album",
+            "release_date": rdate,
+            "year": rdate[:4] if len(rdate) >= 4 else "",
+            "total_tracks": int(alb.get("total_tracks") or 0),
+            "cover_url": imgs[1]["url"] if len(imgs) > 1 else (imgs[0]["url"] if imgs else ""),
+            "spotify_url": (alb.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/album/{alb['id']}",
+        })
+    # Prioritize full albums over singles
+    out.sort(key=lambda x: (x["album_type"] == "album", x["total_tracks"] >= 5), reverse=True)
+    return {"count": len(out), "items": out}
+
+
+# -------------------- Smart Rediscovery for Lab (v2.0) --------------------
+
+
+@app.get("/api/rediscovery")
+def api_rediscovery() -> dict:
+    """Two practical rediscovery feeds replacing Scenealogy inside Lab:
+      1. `mood_revisits`: Albums you ALREADY loved (15+ plays or MusicDB) untouched for 12+ months
+         that are the closest 512-D CLAP audio neighbors to what you've spun in the last 90-180 days.
+      2. `missed_by_favorites`: Guaranteed UNHEARD studio albums by artists you've played 40+ times.
+    """
+    con = get_con()
+    towers = get_towers()
+    triage = get_triage_map()
+    clap = towers["clap"]
+
+    # 1. Recent listening mood centroid (last 120 days, fallback 210 days)
+    recent_rows = con.execute(
+        """
+        select canonical_album_key, artist, album, total_plays, days_since_last_play
+        from main_gold.mart_album_engagement
+        where days_since_last_play is not null and days_since_last_play <= 180 and total_plays >= 5
+        order by (total_plays * 1.0 / (1.0 + days_since_last_play / 30.0)) desc
+        limit 45
+        """
+    ).fetchall()
+
+    anchors: list[tuple[str, str, np.ndarray, float]] = []
+    for k, art, alb, plays, dslp in recent_rows:
+        if k in clap:
+            w = float(np.log1p(plays)) / (1.0 + float(dslp or 0) / 45.0)
+            anchors.append((k, f"{art} — {alb}", clap[k]["vec"], w))
+        if len(anchors) >= 14:
+            break
+
+    mood_revisits: list[dict] = []
+    if anchors:
+        centroid = np.zeros_like(anchors[0][2])
+        for _, _, vec, w in anchors:
+            centroid += w * vec
+        norm_c = float(np.linalg.norm(centroid))
+        if norm_c > 0:
+            centroid /= norm_c
+
+        dormant_rows = con.execute(
+            """
+            select e.canonical_album_key, e.artist, e.album, e.artist_norm, e.total_plays,
+                   e.days_since_last_play, e.last_played_at, e.musicdb_year, e.in_musicdb,
+                   e.spotify_album_id, p.deezer_album_id, coalesce(p.cover_big, p.cover_medium) as cover_url
+            from main_gold.mart_album_engagement e
+            left join main_silver.stg_album_previews p on e.canonical_album_key = p.canonical_album_key
+            where (e.total_plays >= 15 or e.in_musicdb)
+              and e.days_since_last_play is not null
+              and e.days_since_last_play >= 365
+            """
+        ).fetchall()
+
+        scored: list[tuple[float, dict]] = []
+        for r in dormant_rows:
+            k = r[0]
+            if k not in clap:
+                continue
+            v = clap[k]["vec"]
+            c_sim = float(np.dot(centroid, v))
+            best_a_sim, best_a_label = -1.0, ""
+            for _, a_lbl, a_vec, _ in anchors:
+                s = float(np.dot(a_vec, v))
+                if s > best_a_sim:
+                    best_a_sim, best_a_label = s, a_lbl
+            score = 0.72 * c_sim + 0.28 * best_a_sim
+            scored.append((
+                score,
+                {
+                    "canonical_album_key": k,
+                    "artist": r[1],
+                    "album": r[2],
+                    "artist_norm": r[3],
+                    "plays": int(r[4] or 0),
+                    "days_untouched": int(r[5] or 0),
+                    "last_played": str(r[6])[:10] if r[6] else "",
+                    "year": int(r[7] or 0) if r[7] else None,
+                    "in_musicdb": bool(r[8]),
+                    "spotify_album_id": r[9],
+                    "deezer_album_id": int(r[10]) if r[10] else None,
+                    "cover_url": r[11],
+                    "match_pct": round(max(0.0, min(1.0, (best_a_sim + 1.0) / 2.0 if best_a_sim < 0 else best_a_sim)) * 100),
+                    "matched_recent": best_a_label,
+                    "triage_status": triage.get(k),
+                },
+            ))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        seen_art: set[str] = set()
+        for _, item in scored:
+            if item["artist_norm"] in seen_art:
+                continue
+            seen_art.add(item["artist_norm"])
+            mood_revisits.append(item)
+            if len(mood_revisits) >= 24:
+                break
+
+    # 2. Missed studio albums by artists you already listen to (40+ plays or 2+ MusicDB albums)
+    missed_rows = con.execute(
+        """
+        select u.canonical_album_key, u.artist, u.album, u.artist_norm, u.release_year,
+               u.popularity, u.label, u.spotify_album_id, u.best_cover_url,
+               p.deezer_album_id, c.total_plays as artist_plays, c.musicdb_albums
+        from main_gold.mart_unheard_candidates u
+        join main_gold.mart_concerts_crossover c on u.artist_norm = c.artist_norm
+        left join main_silver.stg_album_previews p on u.canonical_album_key = p.canonical_album_key
+        where u.is_unheard_album
+          and (c.total_plays >= 40 or c.musicdb_albums >= 2)
+        order by (c.total_plays * 0.6 + coalesce(u.popularity, 20) * 2.5) desc
+        limit 80
+        """
+    ).fetchall()
+    con.close()
+
+    missed_by_favorites: list[dict] = []
+    seen_missed_art: dict[str, int] = {}
+    for r in missed_rows:
+        k = r[0]
+        st = triage.get(k)
+        if st in ("heard", "dismissed"):
+            continue
+        anorm = r[3]
+        if seen_missed_art.get(anorm, 0) >= 2:
+            continue
+        seen_missed_art[anorm] = seen_missed_art.get(anorm, 0) + 1
+        sid = r[7]
+        missed_by_favorites.append({
+            "canonical_album_key": k,
+            "artist": r[1],
+            "album": r[2],
+            "year": int(r[4] or 0) if r[4] else None,
+            "popularity": int(r[5] or 0) if r[5] is not None else None,
+            "label": r[6] or "",
+            "spotify_album_id": sid,
+            "spotify_url": f"https://open.spotify.com/album/{sid}" if sid else None,
+            "cover_url": r[8],
+            "deezer_album_id": int(r[9]) if r[9] else None,
+            "artist_plays": int(r[10] or 0),
+            "musicdb_albums": int(r[11] or 0),
+            "triage_status": st,
+        })
+        if len(missed_by_favorites) >= 24:
+            break
+
+    return {
+        "recent_anchors": [a[1] for a in anchors[:5]],
+        "mood_revisits": mood_revisits,
+        "missed_by_favorites": missed_by_favorites,
+    }
 
 
 @app.post("/api/shutdown")

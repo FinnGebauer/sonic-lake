@@ -38,6 +38,10 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Removed `&`/`and` bill splitting & Preparty/Afterparty DJ noise + extra tribute patterns (`Madsen & Hansen`, `Lakes & Fires`, `Rumours of Fleetwood Mac`, `Preparty: Talons` eliminated).
   - Reclassified all-day birthdays & public holidays (e.g. `Geburtstag Patrick`, `Grundlovsdag`) as quiet FYI notes instead of blocking red calendar conflicts.
   - Trimmed main nav to 4 high-utility tabs (**`Discover` · `Galaxy` · `Concerts` · `Lab`**), retiring Scenealogy from the main UI while keeping Scene Graph PPR + Studio Producers powering Crate Digger under the hood.
+- [x] **Full-Album Spotify Music Cockpit + Complete New Releases + Smart Rediscovery** *(v2.0)*
+  - Built **Spotify Album Cockpit** drawer (`SpotifyCockpitDrawer.jsx` + `⌘K` Quick Add): live Spotify playlist router pinning **Current Month** (with 1-click `+ Create Januar 2027` / `+ Create Best of 2027`), **`Need to listen`**, and **`Best of <year>`**; instant Spotify album search to drop whole albums straight into any playlist; and an **Album-Grouped Playlist Manager** to inspect playlists by full album, **promote whole albums to `Best of <year>`**, or **remove all tracks of an album in 1 click**.
+  - Upgraded **New Releases Radar** (`crawl_label_radar.py`) to sweep both your **top 160 active favorite artists** (with local `artist_spotify_ids.json` cache) AND **top 28 indie labels** (`145` verified studio drops, `106` unheard) with a 1-click **`+ Month`** button right on every drop card.
+  - Replaced Scenealogy with **Smart Rediscovery** (`GET /api/rediscovery`) inside **Lab**: **Current Mood Revisits** (512-D CLAP nearest dormant favorites to your last-90d spins) + **Missed by Favorite Artists** (strictly unheard LPs by 40+ play artists).
 
 ---
 

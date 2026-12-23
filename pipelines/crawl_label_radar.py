@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Indie Label New-Release Radar Crawler (Sonic Lake v1.3).
+"""New Releases Radar Crawler: Favorite Artists + 28 Indie Labels (Sonic Lake v2.0).
 
-Watches your top indie labels (dynamically derived from MusicDB, filtering out
-major conglomerates) for recent full-length studio album drops within a rolling
-window (default 180 days, automatically 2026->2027-proof via `date.today()`).
+Combines TWO high-signal release feeds over a rolling 180-day 2026->2027+ window:
+  1. **Favorite Active Artists (`source_kind="artist"`)**:
+     Dynamically loads your top ~160 active artists from ListenBrainz + MusicDB
+     (excluding disbanded/deceased acts from `raw_artist_lifespans.parquet`),
+     caches exact `artist_norm -> spotify_artist_id` mappings locally in
+     `data/bronze/artist_spotify_ids.json`, and checks `/v1/artists/{id}/albums`
+     for brand-new studio LPs.
+  2. **Top 28 Indie Labels (`source_kind="label"`)**:
+     Dynamically loads your top non-major MusicDB indie labels, queries Spotify
+     Search (`label:"<label>" year:YYYY-YYYY`, `market=US`), and verifies the
+     actual `label` field via `/v1/albums?ids=...`.
+  3. Releases appearing in both are tagged `source_kind="both"`.
 
-For every discovered release:
-  1. Queries Spotify Search (`label:"<label>" year:YYYY-YYYY`, `type=album`, `market=US`).
-  2. Batch-hydrates via `/v1/albums?ids=...` to verify the true `label` field
-     (eliminating Spotify fuzzy-search bleed) and pull exact `release_date`,
-     `popularity`, `total_tracks`, and artwork.
-  3. Cross-checks against `main_gold.mart_album_engagement` to flag whether the
-     album is `is_unheard` and whether you already know the artist (`artist_plays`).
-  4. Looks up `deezer_album_id` (reusing `raw_album_previews.parquet` cache first,
-     then querying Deezer's public album search) so every fresh drop is immediately
-     playable with 30s previews in Sonic Lake.
+Every verified studio drop is cross-checked against `mart_album_engagement`
+(`is_unheard`, `artist_plays`, `in_musicdb`) and matched to a permanent
+`deezer_album_id` for instant 30s audio previews in Sonic Lake.
 
 Output: `data/bronze/raw_label_radar.parquet`
 """
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import re
 import sys
 import time
@@ -47,33 +50,18 @@ from text_norm import core_album_norm, norm_text  # noqa: E402
 console = Console()
 DB_PATH = ROOT / "data" / "sonic_lake.duckdb"
 PREVIEWS_PATH = ROOT / "data" / "bronze" / "raw_album_previews.parquet"
+LIFESPANS_PATH = ROOT / "data" / "bronze" / "raw_artist_lifespans.parquet"
+ARTIST_ID_CACHE = ROOT / "data" / "bronze" / "artist_spotify_ids.json"
 OUT_PATH = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
-USER_AGENT = "SonicLake/1.3 (https://github.com/FinnGebauer/sonic-lake)"
+USER_AGENT = "SonicLake/2.0 (https://github.com/FinnGebauer/sonic-lake)"
 
 MAJOR_SKIP = (
-    "columbia",
-    "atlantic",
-    "sony",
-    "warner",
-    "universal",
-    "interscope",
-    "capitol",
-    "rca",
-    "republic",
-    "island",
-    "geffen",
-    "virgin",
-    "elektra",
-    "parlophone",
-    "def jam",
-    "epic",
-    "self-released",
-    "independent",
-    "not on label",
-    "various",
+    "columbia", "atlantic", "sony", "warner", "universal", "interscope",
+    "capitol", "rca", "republic", "island", "geffen", "virgin", "elektra",
+    "parlophone", "def jam", "epic", "self-released", "independent",
+    "not on label", "various",
 )
 
-# Extra iconic indie labels to keep on radar even if MusicDB count is lower
 EXTRA_INDIE_LABELS = [
     ("Sacred Bones", "Sacred Bones Records"),
     ("Sargent House", "Sargent House"),
@@ -88,11 +76,11 @@ STOCK_LABEL_RE = re.compile(
 )
 
 EXTRA_NOISE_RE = re.compile(
-    r"(\(live\)|\blive\s+\d{2,4}\b|\blive\s+at\b|\blive\s+from\b|\blive\s+in\b|\blive\s+on\b|\blive\s+session\b)",
+    r"(\(live\)|\blive\s+\d{2,4}\b|\blive\s+at\b|\blive\s+from\b|\blive\s+in\b|\blive\s+on\b|\blive\s+session\b|"
+    r"\bacoustic\b|\bcommentary\b|\binstrumental\b|\bdeluxe\b|\bremaster(?:ed)?\b|\banniversary\b|\bexpanded\b)",
     re.I,
 )
 
-# Short/ambiguous label stems that need a stricter Spotify query & verification token
 LABEL_QUERY_OVERRIDES = {
     "domino": ("Domino Recording", r"\bdomino\b"),
     "merge": ("Merge Records", r"\bmerge\s+records?\b"),
@@ -107,10 +95,8 @@ LABEL_QUERY_OVERRIDES = {
 def clean_label_query(raw_label: str) -> str:
     """Turn e.g. 'Domino Recording Co' or 'Sub Pop Records' into a crisp Spotify search token."""
     s = raw_label.strip()
-    # Handle slash-combined labels like "Anti/Epitaph" -> take first or skip dup
     if "/" in s:
         s = s.split("/")[0].strip()
-    # Strip trailing corporate suffixes for broader, cleaner Spotify matching
     s = re.sub(
         r"\b(Recording Co\.?|Recordings|Records|Productions|Music|Inc\.?|Ltd\.?|LLC)\b",
         "",
@@ -179,6 +165,38 @@ def load_watched_labels(max_labels: int = 24) -> list[dict]:
     return watched
 
 
+def load_watched_artists(max_artists: int = 160) -> list[dict]:
+    """Load top active favorite artists from ListenBrainz + MusicDB (excluding ended/deceased acts)."""
+    if not DB_PATH.exists():
+        return []
+    con = duckdb.connect(str(DB_PATH), read_only=True)
+    ended_set: set[str] = set()
+    if LIFESPANS_PATH.exists():
+        for an, ended in con.execute(f"SELECT artist_norm, ended FROM read_parquet('{LIFESPANS_PATH}')").fetchall():
+            if ended and an:
+                ended_set.add(an)
+    rows = con.execute(
+        """
+        SELECT artist_norm, artist, COALESCE(total_plays, 0) AS plays,
+               COALESCE(musicdb_albums, 0) AS mdb_alb, COALESCE(musicdb_favorites, 0) AS mdb_fav
+        FROM main_gold.mart_concerts_crossover
+        WHERE COALESCE(total_plays, 0) >= 40 OR COALESCE(musicdb_albums, 0) >= 2 OR COALESCE(musicdb_favorites, 0) >= 1
+        ORDER BY (COALESCE(musicdb_favorites, 0) * 180 + COALESCE(musicdb_albums, 0) * 60 + COALESCE(total_plays, 0)) DESC
+        LIMIT 300
+        """
+    ).fetchall()
+    con.close()
+
+    out: list[dict] = []
+    for anorm, name, plays, mdb_alb, mdb_fav in rows:
+        if not anorm or anorm in ended_set or len(anorm) < 2:
+            continue
+        out.append({"artist_norm": anorm, "artist": name, "plays": int(plays), "mdb_alb": int(mdb_alb), "mdb_fav": int(mdb_fav)})
+        if len(out) >= max_artists:
+            break
+    return out
+
+
 def parse_release_date(date_str: str | None) -> datetime.date | None:
     if not date_str:
         return None
@@ -196,7 +214,6 @@ def parse_release_date(date_str: str | None) -> datetime.date | None:
 
 
 def load_user_history() -> tuple[dict[str, tuple[int, bool]], dict[str, int]]:
-    """Return (album_key -> (plays, in_musicdb), artist_norm -> total_plays)."""
     alb_map: dict[str, tuple[int, bool]] = {}
     art_map: dict[str, int] = {}
     if not DB_PATH.exists():
@@ -217,7 +234,6 @@ def load_user_history() -> tuple[dict[str, tuple[int, bool]], dict[str, int]]:
 
 
 def load_preview_cache() -> dict[str, int]:
-    """Reuse existing canonical_album_key -> deezer_album_id from raw_album_previews.parquet."""
     cache: dict[str, int] = {}
     if PREVIEWS_PATH.exists():
         tbl = pq.read_table(PREVIEWS_PATH, columns=["canonical_album_key", "deezer_album_id"])
@@ -236,7 +252,6 @@ def load_preview_cache() -> dict[str, int]:
 
 
 def lookup_deezer_album_id(client: httpx.Client, artist: str, album: str) -> int | None:
-    """Fast lookup of Deezer album ID for live 30s track previews."""
     anorm = norm_text(artist)
     alnorm = core_album_norm(album)
     queries = [f'artist:"{artist}" album:"{album}"', f"{artist} {album}"]
@@ -258,7 +273,45 @@ def lookup_deezer_album_id(client: httpx.Client, artist: str, album: str) -> int
     return None
 
 
-def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deezer: bool = True) -> list[dict]:
+def resolve_artist_ids(sp: SpotifyPublicClient, artists: list[dict]) -> dict[str, str]:
+    """Resolve and locally cache exact `artist_norm -> spotify_artist_id`."""
+    cache: dict[str, str] = {}
+    if ARTIST_ID_CACHE.exists():
+        try:
+            cache = json.loads(ARTIST_ID_CACHE.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    missing = [a for a in artists if a["artist_norm"] not in cache]
+    if missing:
+        console.print(f"[cyan]Resolving Spotify artist IDs for {len(missing)} favorite artists (cached for future runs)...[/cyan]")
+        resolved = 0
+        for idx, a in enumerate(missing, 1):
+            res = sp.get("search", {"q": f'artist:"{a["artist"]}"', "type": "artist", "market": "US", "limit": 5})
+            items = (res.get("artists") or {}).get("items") or []
+            best_id = ""
+            # Exact normalized match first, preferring higher followers/popularity
+            exact = [it for it in items if norm_text(it.get("name") or "") == a["artist_norm"]]
+            if exact:
+                exact.sort(key=lambda x: int(x.get("popularity") or 0), reverse=True)
+                best_id = exact[0]["id"]
+            cache[a["artist_norm"]] = best_id  # cache empty string too so misses aren't retried endlessly
+            if best_id:
+                resolved += 1
+            if idx % 30 == 0 or idx == len(missing):
+                console.print(f"  [{idx:3d}/{len(missing)}] Resolved {resolved} exact artist IDs")
+            time.sleep(0.05)
+        ARTIST_ID_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        ARTIST_ID_CACHE.write_text(json.dumps(cache, indent=2, ensure_ascii=False))
+    return cache
+
+
+def crawl_label_radar(
+    lookback_days: int = 180,
+    max_labels: int = 24,
+    max_artists: int = 160,
+    fetch_deezer: bool = True,
+) -> list[dict]:
     today = datetime.date.today()
     cutoff = today - datetime.timedelta(days=lookback_days)
     future_cap = today + datetime.timedelta(days=45)
@@ -266,57 +319,82 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
     y_end = future_cap.year
     year_filter = f"{y_start}-{y_end}" if y_start != y_end else f"{y_end}"
 
-    watched = load_watched_labels(max_labels=max_labels)
-    console.print(
-        f"[cyan]Indie Label Radar:[/cyan] Watching [bold]{len(watched)}[/bold] favorite indie labels "
-        f"for studio drops since [bold]{cutoff.isoformat()}[/bold] (year:{year_filter})..."
-    )
-
     sp = SpotifyPublicClient()
-    candidate_ids: dict[str, dict] = {}  # spotify_album_id -> watched label metadata
 
-    for idx, wl in enumerate(watched, 1):
-        q_lbl = wl["query"]
-        q = f'label:"{q_lbl}" year:{year_filter}'
-        found_lbl = 0
+    # Track candidate spotify_album_id -> {"label_meta": dict | None, "from_artist": bool}
+    candidates: dict[str, dict] = {}
+
+    # 1. Sweep Top 28 Favorite Indie Labels
+    watched_labels = load_watched_labels(max_labels=max_labels)
+    console.print(
+        f"[cyan]New Releases Radar (1/2 — Indie Labels):[/cyan] Watching [bold]{len(watched_labels)}[/bold] labels "
+        f"since [bold]{cutoff.isoformat()}[/bold]..."
+    )
+    for idx, wl in enumerate(watched_labels, 1):
+        q = f'label:"{wl["query"]}" year:{year_filter}'
         for offset in (0, 30):
             res = sp.get("search", {"q": q, "type": "album", "market": "US", "limit": 30, "offset": offset})
             items = (res.get("albums") or {}).get("items") or []
             if not items:
                 break
             for alb in items:
-                if alb.get("album_type") != "album":
-                    continue
-                if int(alb.get("total_tracks") or 0) < 5:
+                if alb.get("album_type") != "album" or int(alb.get("total_tracks") or 0) < 5:
                     continue
                 title = alb.get("name") or ""
                 if not title or NOISE_TITLE_RE.search(title) or EXTRA_NOISE_RE.search(title):
                     continue
                 arts = alb.get("artists") or []
-                if not arts:
-                    continue
-                artist = arts[0].get("name") or ""
-                if artist.lower() in ("various artists", "various"):
+                if not arts or (arts[0].get("name") or "").lower() in ("various artists", "various"):
                     continue
                 rdate = parse_release_date(alb.get("release_date"))
                 if not rdate or rdate < cutoff or rdate > future_cap:
                     continue
                 sid = alb.get("id")
-                if sid and sid not in candidate_ids:
-                    candidate_ids[sid] = wl
-                    found_lbl += 1
+                if sid:
+                    entry = candidates.setdefault(sid, {"label_meta": None, "from_artist": False})
+                    if not entry["label_meta"]:
+                        entry["label_meta"] = wl
             if len(items) < 30:
                 break
-        if idx % 6 == 0 or idx == len(watched):
-            console.print(f"  [{idx:2d}/{len(watched)}] Scanned up to {wl['display_label']} ({len(candidate_ids)} candidate albums)")
-        time.sleep(0.08)
+        if idx % 10 == 0 or idx == len(watched_labels):
+            console.print(f"  [{idx:2d}/{len(watched_labels)}] Scanned up to {wl['display_label']} ({len(candidates)} candidates)")
+        time.sleep(0.06)
 
-    console.print(f"[cyan]Hydrating {len(candidate_ids)} candidate albums via Spotify /v1/albums to verify labels...[/cyan]")
+    # 2. Sweep Top Active Favorite Artists
+    watched_artists = load_watched_artists(max_artists=max_artists)
+    artist_id_map = resolve_artist_ids(sp, watched_artists)
+    valid_art = [(a, artist_id_map.get(a["artist_norm"])) for a in watched_artists if artist_id_map.get(a["artist_norm"])]
+    console.print(
+        f"[cyan]New Releases Radar (2/2 — Favorite Artists):[/cyan] Scanning [bold]{len(valid_art)}[/bold] active favorite artists..."
+    )
+    art_hits = 0
+    for idx, (a, aid) in enumerate(valid_art, 1):
+        res = sp.get(f"artists/{aid}/albums", {"include_groups": "album", "market": "US", "limit": 6})
+        for alb in res.get("items") or []:
+            if alb.get("album_type") != "album" or int(alb.get("total_tracks") or 0) < 5:
+                continue
+            title = alb.get("name") or ""
+            if not title or NOISE_TITLE_RE.search(title) or EXTRA_NOISE_RE.search(title):
+                continue
+            rdate = parse_release_date(alb.get("release_date"))
+            if not rdate or rdate < cutoff or rdate > future_cap:
+                continue
+            sid = alb.get("id")
+            if sid:
+                entry = candidates.setdefault(sid, {"label_meta": None, "from_artist": False})
+                entry["from_artist"] = True
+                art_hits += 1
+        if idx % 40 == 0 or idx == len(valid_art):
+            console.print(f"  [{idx:3d}/{len(valid_art)}] Found {art_hits} recent studio drops from your favorite artists")
+        time.sleep(0.04)
+
+    # 3. Batch hydrate via /v1/albums?ids=... to verify labels & pull exact metadata
+    console.print(f"[cyan]Hydrating {len(candidates)} candidate albums via Spotify /v1/albums...[/cyan]")
     alb_history, art_history = load_user_history()
     preview_cache = load_preview_cache()
 
-    all_ids = list(candidate_ids.keys())
-    verified: dict[str, dict] = {}  # canonical_album_key -> row
+    all_ids = list(candidates.keys())
+    verified: dict[str, dict] = {}
 
     for i in range(0, len(all_ids), 20):
         batch = all_ids[i : i + 20]
@@ -325,13 +403,21 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
             if not alb:
                 continue
             sid = alb.get("id") or ""
-            wl = candidate_ids.get(sid) or {}
+            cmeta = candidates.get(sid) or {}
+            wl = cmeta.get("label_meta")
+            from_artist = bool(cmeta.get("from_artist"))
             actual_label = (alb.get("label") or "").strip()
-            if not actual_label or STOCK_LABEL_RE.search(actual_label):
+            if STOCK_LABEL_RE.search(actual_label):
                 continue
-            # Verify the actual Spotify label matches our watched label regex (word-boundary safe)
-            vpat = wl.get("verify_re") or ""
-            if vpat and not re.search(vpat, actual_label, re.I):
+
+            # Check whether it genuinely matched a watched indie label
+            label_ok = False
+            if wl:
+                vpat = wl.get("verify_re") or ""
+                if actual_label and (not vpat or re.search(vpat, actual_label, re.I)):
+                    label_ok = True
+
+            if not label_ok and not from_artist:
                 continue
 
             title = (alb.get("name") or "").strip()
@@ -342,8 +428,7 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
             if artist.lower() in ("various artists", "various"):
                 continue
 
-            rdate_str = alb.get("release_date") or ""
-            rdate = parse_release_date(rdate_str)
+            rdate = parse_release_date(alb.get("release_date"))
             if not rdate or rdate < cutoff or rdate > future_cap:
                 continue
 
@@ -352,7 +437,11 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
             if not anorm or not alnorm:
                 continue
             key = f"{anorm}::{alnorm}"
+
+            source_kind = "both" if (label_ok and from_artist) else ("artist" if from_artist else "label")
             if key in verified:
+                if verified[key]["source_kind"] != source_kind:
+                    verified[key]["source_kind"] = "both"
                 continue
 
             imgs = alb.get("images") or []
@@ -367,9 +456,10 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
                 "album": title,
                 "artist_norm": anorm,
                 "album_norm": alnorm,
-                "watched_label": wl.get("display_label") or actual_label,
+                "source_kind": source_kind,
+                "watched_label": (wl.get("display_label") if label_ok and wl else actual_label) or "",
                 "spotify_label": actual_label,
-                "label_musicdb_count": int(wl.get("musicdb_count") or 0),
+                "label_musicdb_count": int(wl.get("musicdb_count") or 0) if (label_ok and wl) else 0,
                 "release_date": rdate.isoformat(),
                 "release_year": rdate.year,
                 "total_tracks": int(alb.get("total_tracks") or 0),
@@ -384,11 +474,11 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
                 "artist_plays": art_plays,
                 "crawled_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
-        time.sleep(0.08)
+        time.sleep(0.06)
 
     rows = sorted(
         verified.values(),
-        key=lambda r: (r["release_date"], r["artist_plays"] > 0, r["popularity"]),
+        key=lambda r: (r["release_date"], r["source_kind"] in ("artist", "both"), r["artist_plays"], r["popularity"]),
         reverse=True,
     )
 
@@ -416,6 +506,7 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
             ("album", pa.string()),
             ("artist_norm", pa.string()),
             ("album_norm", pa.string()),
+            ("source_kind", pa.string()),
             ("watched_label", pa.string()),
             ("spotify_label", pa.string()),
             ("label_musicdb_count", pa.int64()),
@@ -434,48 +525,40 @@ def crawl_label_radar(lookback_days: int = 180, max_labels: int = 24, fetch_deez
             ("crawled_at", pa.string()),
         ]
     )
-    tbl = pa.Table.from_pylist(rows, schema=schema)
-    pq.write_table(tbl, OUT_PATH, compression="zstd")
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), OUT_PATH, compression="zstd")
 
     unheard_n = sum(1 for r in rows if r["is_unheard"])
-    known_art_n = sum(1 for r in rows if r["is_unheard"] and r["artist_plays"] > 0)
+    art_n = sum(1 for r in rows if r["source_kind"] in ("artist", "both"))
+    lbl_n = sum(1 for r in rows if r["source_kind"] in ("label", "both"))
     console.print(
-        f"[bold green]Saved {len(rows)} verified indie label drops[/bold green] "
-        f"({unheard_n} unheard, {known_art_n} from artists you already love) → {OUT_PATH}"
+        f"[bold green]Saved {len(rows)} verified new releases[/bold green] "
+        f"({unheard_n} unheard · {art_n} from favorite artists · {lbl_n} from watched indie labels) → {OUT_PATH}"
     )
 
-    t = Table(title=f"Newest Indie Label Drops (Last {lookback_days} Days)", show_lines=False)
+    t = Table(title=f"Newest Studio Drops (Last {lookback_days} Days)", show_lines=False)
     t.add_column("Date", style="cyan")
     t.add_column("Artist — Album", style="bold")
+    t.add_column("Feed", style="magenta")
     t.add_column("Label", style="green")
     t.add_column("Status")
-    t.add_column("Preview")
     for r in rows[:15]:
-        st = (
-            "[magenta]UNHEARD (Known Artist!)[/magenta]"
-            if r["is_unheard"] and r["artist_plays"] > 0
-            else ("[green]UNHEARD[/green]" if r["is_unheard"] else "[dim]Heard[/dim]")
-        )
-        t.add_row(
-            r["release_date"],
-            f"{r['artist']} — {r['album']}",
-            r["watched_label"],
-            st,
-            "▶" if r["deezer_album_id"] else "—",
-        )
+        st = "[green]UNHEARD[/green]" if r["is_unheard"] else "[dim]Heard[/dim]"
+        t.add_row(r["release_date"], f"{r['artist']} — {r['album']}", r["source_kind"], r["watched_label"][:22], st)
     console.print(t)
     return rows
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sonic Lake — Indie Label New-Release Radar")
-    parser.add_argument("--lookback-days", type=int, default=180, help="Rolling lookback window in days (default: 180)")
-    parser.add_argument("--max-labels", type=int, default=24, help="Number of top indie labels to watch (default: 24)")
-    parser.add_argument("--no-deezer", action="store_true", help="Skip Deezer preview ID lookup")
+    parser = argparse.ArgumentParser(description="Sonic Lake — New Releases Radar (Favorite Artists + Indie Labels)")
+    parser.add_argument("--lookback-days", type=int, default=180)
+    parser.add_argument("--max-labels", type=int, default=24)
+    parser.add_argument("--max-artists", type=int, default=160)
+    parser.add_argument("--no-deezer", action="store_true")
     args = parser.parse_args()
     crawl_label_radar(
         lookback_days=args.lookback_days,
         max_labels=args.max_labels,
+        max_artists=args.max_artists,
         fetch_deezer=not args.no_deezer,
     )
 

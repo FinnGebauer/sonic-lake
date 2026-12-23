@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Disc3, Compass, Ticket, BarChart3, Play, Pause, Volume2, ListMusic, Send, X, Power } from "lucide-react";
+import { Disc3, Compass, Ticket, BarChart3, Play, Pause, Volume2, ListMusic, Search, Power } from "lucide-react";
 import CrateDigger from "./components/CrateDigger.jsx";
 import SonicUniverse from "./components/SonicUniverse.jsx";
 import ConcertsView from "./components/ConcertsView.jsx";
 import ListeningLabView from "./components/ListeningLabView.jsx";
+import SpotifyCockpitDrawer from "./components/SpotifyCockpitDrawer.jsx";
 
 export default function App() {
   const [tab, setTab] = useState("discover");
@@ -11,15 +12,21 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [concertBadge, setConcertBadge] = useState(null);
   const [queue, setQueue] = useState({ queued: [], staged_musicdb: [], target_playlist: null });
-  const [showQueue, setShowQueue] = useState(false);
-  const [appendExisting, setAppendExisting] = useState(true);
-  const [playlistName, setPlaylistName] = useState("Need to listen");
-  const [pushStatus, setPushStatus] = useState("");
+  const [cockpitOpen, setCockpitOpen] = useState(false);
+  const [cockpitMode, setCockpitMode] = useState("queue");
+  const [playlistsData, setPlaylistsData] = useState(null);
 
   // Global 30s Audio Preview Player
   const audioRef = useRef(null);
   const [nowPlaying, setNowPlaying] = useState(null); // { artist, album, cover, tracks, idx }
   const [isPlaying, setIsPlaying] = useState(false);
+
+  async function refreshPlaylists(force = false) {
+    try {
+      const p = await fetch(`/api/spotify/playlists?refresh=${force ? "true" : "false"}`).then(r => (r.ok ? r.json() : null));
+      if (p) setPlaylistsData(p);
+    } catch (_) {}
+  }
 
   async function refreshMeta() {
     try {
@@ -34,11 +41,24 @@ export default function App() {
     } catch (_) {}
   }
 
-  useEffect(() => { refreshMeta(); }, []);
+  useEffect(() => {
+    refreshMeta();
+    refreshPlaylists(false);
+  }, []);
 
-  // Spacebar toggles preview play/pause when not typing in an input
+  // Spacebar toggles preview play/pause; ⌘K / Ctrl+K opens Quick Album Add!
   useEffect(() => {
     function onKey(e) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCockpitMode("search");
+        setCockpitOpen(true);
+        return;
+      }
+      if (e.key === "Escape" && cockpitOpen) {
+        setCockpitOpen(false);
+        return;
+      }
       if (e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
         if (audioRef.current && nowPlaying) {
           e.preventDefault();
@@ -49,7 +69,7 @@ export default function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [nowPlaying]);
+  }, [nowPlaying, cockpitOpen]);
 
   async function playAlbum(item) {
     try {
@@ -90,33 +110,6 @@ export default function App() {
       body: JSON.stringify({ canonical_album_key: key, status, artist, album }),
     });
     refreshMeta();
-  }
-
-  async function pushCrateToSpotify() {
-    setPushStatus(appendExisting ? "Appending full albums to Need to listen..." : "Creating new Spotify playlist...");
-    try {
-      const res = await fetch("/api/spotify/push-crate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          playlist_name: playlistName,
-          append_existing: appendExisting,
-          full_albums: true,
-          clear_queue_after: true,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setPushStatus(data.detail || "Failed");
-      } else {
-        const verb = data.appended ? "Appended" : "Created";
-        const dupeNote = data.skipped_dupes ? ` (${data.skipped_dupes} already on playlist)` : "";
-        setPushStatus(`${verb} ${data.album_count} full album(s) (${data.tracks_added} tracks)${dupeNote}!`);
-        refreshMeta();
-      }
-    } catch (e) {
-      setPushStatus("Error pushing playlist");
-    }
   }
 
   const tabs = [
@@ -172,11 +165,26 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setShowQueue(v => !v)}
+              onClick={() => {
+                setCockpitMode("search");
+                setCockpitOpen(true);
+              }}
+              className="hidden sm:flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border border-slate-800 bg-slate-900/90 text-slate-300 hover:border-emerald-500/50 hover:text-white transition"
+              title="Quickly search Spotify and add any full album (⌘K)"
+            >
+              <Search className="w-3.5 h-3.5 text-slate-400" />
+              <span>Add Album</span>
+              <kbd className="text-[10px] font-mono px-1 rounded bg-slate-950 border border-slate-800 text-slate-500">⌘K</kbd>
+            </button>
+            <button
+              onClick={() => {
+                setCockpitMode(v => (cockpitOpen ? v : "queue"));
+                setCockpitOpen(v => !v);
+              }}
               className="flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition"
             >
               <ListMusic className="w-3.5 h-3.5" />
-              Crate ({queue.queued.length})
+              Spotify ({queue.queued.length})
             </button>
             <button
               onClick={async () => {
@@ -196,7 +204,14 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-4">
-        {tab === "discover" && <CrateDigger onPlay={playAlbum} onTriage={triageAlbum} />}
+        {tab === "discover" && (
+          <CrateDigger
+            onPlay={playAlbum}
+            onTriage={triageAlbum}
+            currentMonthPlaylist={playlistsData?.pinned?.current_month || null}
+            onPlaylistMutated={() => refreshPlaylists(true)}
+          />
+        )}
         {tab === "galaxy" && (
           <SonicUniverse
             onPlay={playAlbum}
@@ -208,86 +223,20 @@ export default function App() {
           />
         )}
         {tab === "concerts" && <ConcertsView />}
-        {tab === "lab" && <ListeningLabView onPlay={playAlbum} />}
+        {tab === "lab" && <ListeningLabView onPlay={playAlbum} onTriage={triageAlbum} />}
       </main>
 
-      {/* Queued Crate Slide-over */}
-      {showQueue && (
-        <div className="fixed right-4 top-16 bottom-20 w-96 z-40 rounded-xl border border-slate-800 bg-[#111622] shadow-2xl flex flex-col p-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-            <span className="text-sm font-semibold">Spotify Discovery Crate ({queue.queued.length})</span>
-            <button onClick={() => setShowQueue(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
-          </div>
-          <div className="flex-1 overflow-y-auto py-3 space-y-2">
-            {queue.queued.length === 0 ? (
-              <p className="text-xs text-slate-400 text-center py-8">Click "+ Crate" on any album to queue it for Spotify.</p>
-            ) : queue.queued.map(q => (
-              <div key={q.key} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/80 border border-slate-800 text-xs">
-                <div className="min-w-0">
-                  <div className="font-medium truncate">{q.artist}</div>
-                  <div className="text-slate-400 truncate">{q.album} {q.year ? `(${q.year})` : ""}</div>
-                </div>
-                <button onClick={() => triageAlbum(q.key, "clear")} className="text-slate-500 hover:text-rose-400 px-1.5">×</button>
-              </div>
-            ))}
-          </div>
-          <div className="pt-3 border-t border-slate-800 space-y-2">
-            <div className="flex items-center justify-between gap-1.5 text-[11px]">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAppendExisting(true);
-                    setPlaylistName(queue.target_playlist?.name || "Need to listen");
-                  }}
-                  className={`px-2 py-0.5 rounded border transition ${
-                    appendExisting
-                      ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
-                      : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-600"
-                  }`}
-                >
-                  Append to "{queue.target_playlist?.name || "Need to listen"}"
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAppendExisting(false);
-                    setPlaylistName("Sonic Lake Discovery Crate");
-                  }}
-                  className={`px-2 py-0.5 rounded border transition ${
-                    !appendExisting
-                      ? "border-indigo-400 bg-indigo-500/20 text-indigo-200"
-                      : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-600"
-                  }`}
-                >
-                  New Playlist
-                </button>
-              </div>
-              {appendExisting && queue.target_playlist?.url && (
-                <a href={queue.target_playlist.url} target="_blank" rel="noreferrer" className="text-emerald-300 hover:text-emerald-200 font-mono">
-                  Open ↗
-                </a>
-              )}
-            </div>
-            {!appendExisting && (
-              <input
-                value={playlistName}
-                onChange={e => setPlaylistName(e.target.value)}
-                className="w-full text-xs px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
-                placeholder="New playlist name..."
-              />
-            )}
-            <button
-              disabled={queue.queued.length === 0}
-              onClick={pushCrateToSpotify}
-              className="w-full flex items-center justify-center gap-1.5 text-xs font-medium py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white transition"
-            >
-              <Send className="w-3.5 h-3.5" /> {appendExisting ? `Append Full Albums → ${queue.target_playlist?.name || "Need to listen"}` : "Create New Full-Album Playlist"}
-            </button>
-            {pushStatus && <p className="text-[11px] text-emerald-300 break-all">{pushStatus}</p>}
-          </div>
-        </div>
-      )}
+      {/* Full-Album Spotify Cockpit Drawer */}
+      <SpotifyCockpitDrawer
+        open={cockpitOpen}
+        initialMode={cockpitMode}
+        onClose={() => setCockpitOpen(false)}
+        queue={queue}
+        onClearQueueItem={k => triageAlbum(k, "clear")}
+        onQueueChanged={refreshMeta}
+        playlistsData={playlistsData}
+        onRefreshPlaylists={refreshPlaylists}
+      />
 
       {/* Persistent 30s Audio Preview Player */}
       <footer className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-800 bg-[#0e131d]/95 backdrop-blur px-5 py-2.5">

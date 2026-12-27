@@ -157,6 +157,115 @@ class SpotifyUserAPI:
 
 
 def load_forgotten_pool(con: duckdb.DuckDBPyConnection, mode: str = "rotating") -> list[dict]:
+    if mode == "mood":
+        towers = ranker.load_towers()
+        clap = towers["clap"]
+        recent_rows = con.execute(
+            """
+            select canonical_album_key, total_plays, days_since_last_play
+            from main_gold.mart_album_engagement
+            where days_since_last_play is not null and days_since_last_play <= 180 and total_plays >= 5
+            order by (total_plays * 1.0 / (1.0 + days_since_last_play / 30.0)) desc
+            limit 45
+            """
+        ).fetchall()
+        anchors = []
+        for k, plays, dslp in recent_rows:
+            if k in clap:
+                w = float(np.log1p(plays)) / (1.0 + float(dslp or 0) / 45.0)
+                anchors.append((clap[k]["vec"], w))
+            if len(anchors) >= 14:
+                break
+        if anchors:
+            centroid = np.zeros_like(anchors[0][0])
+            for vec, w in anchors:
+                centroid += w * vec
+            norm_c = float(np.linalg.norm(centroid))
+            if norm_c > 0:
+                centroid /= norm_c
+            dormant_rows = con.execute(
+                """
+                select e.canonical_album_key, e.artist_norm, e.artist, e.album, e.total_plays,
+                       e.unique_tracks_played, e.active_months, cast(e.last_played_at as varchar),
+                       e.days_since_last_play, e.in_musicdb, e.musicdb_year, e.spotify_album_id
+                from main_gold.mart_album_engagement e
+                where (e.total_plays >= 15 or e.in_musicdb)
+                  and e.days_since_last_play is not null
+                  and e.days_since_last_play >= 365
+                """
+            ).fetchall()
+            scored = []
+            for r in dormant_rows:
+                ck = r[0]
+                if ck not in clap:
+                    continue
+                v = clap[ck]["vec"]
+                c_sim = float(np.dot(centroid, v))
+                best_a = max(float(np.dot(av, v)) for av, _ in anchors)
+                scored.append((
+                    0.72 * c_sim + 0.28 * best_a,
+                    {
+                        "canonical_album_key": ck,
+                        "artist_norm": r[1] or norm_text(r[2]),
+                        "artist": r[2],
+                        "album": r[3],
+                        "total_plays": int(r[4] or 0),
+                        "unique_tracks_played": int(r[5] or 0),
+                        "active_months": int(r[6] or 0),
+                        "last_played": str(r[7] or "")[:10],
+                        "days_since_last_play": int(r[8] or 0),
+                        "in_musicdb": bool(r[9]),
+                        "musicdb_year": r[10],
+                        "spotify_album_id": r[11],
+                    },
+                ))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return [item for _, item in scored[:120]]
+
+    if mode in ("evergreen", "flash"):
+        if mode == "evergreen":
+            where_sql = "e.obsession_archetype in ('Evergreen Classic', 'Slow-Burn Grower') and e.days_since_last_play >= 365"
+            order_sql = "case when e.obsession_archetype = 'Evergreen Classic' then 0 else 1 end, e.active_years desc, e.total_plays desc"
+        else:
+            where_sql = "e.obsession_archetype = 'Flash-in-the-Pan' and e.days_since_last_play >= 730"
+            order_sql = "e.peak_month_share desc, e.total_plays desc"
+        rows = con.execute(f"""
+            select
+                e.canonical_album_key,
+                e.artist_norm,
+                e.artist,
+                e.album,
+                e.total_plays,
+                e.unique_tracks_played,
+                e.active_months,
+                cast(e.last_played_at as varchar) as last_played,
+                e.days_since_last_play,
+                e.in_musicdb,
+                e.musicdb_year,
+                e.spotify_album_id
+            from main_gold.mart_album_engagement e
+            where {where_sql}
+            order by {order_sql}
+            limit 250
+        """).fetchall()
+        return [
+            {
+                "canonical_album_key": r[0],
+                "artist_norm": r[1] or norm_text(r[2]),
+                "artist": r[2],
+                "album": r[3],
+                "total_plays": int(r[4] or 0),
+                "unique_tracks_played": int(r[5] or 0),
+                "active_months": int(r[6] or 0),
+                "last_played": str(r[7] or "")[:10],
+                "days_since_last_play": int(r[8] or 0),
+                "in_musicdb": bool(r[9]),
+                "musicdb_year": r[10],
+                "spotify_album_id": r[11],
+            }
+            for r in rows
+        ]
+
     extra_where = "and f.days_since_last_play >= 1460" if mode == "deep_cut" else ""
     rows = con.execute(f"""
         select
@@ -210,7 +319,7 @@ def select_forgotten_albums(
     avoid_keys = avoid_keys or set()
     avoid_artists = set(avoid_artists or set())
 
-    if mode == "top":
+    if mode in ("top", "mood", "evergreen", "flash"):
         selected = []
         seen_art = set(avoid_artists)
         for item in pool:
@@ -467,7 +576,7 @@ def run_forgotten_playlist(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Create or refresh Sonic Lake's Full-Album Forgotten Obsessions Spotify playlist")
-    parser.add_argument("--mode", choices=["top", "rotating", "deep_cut"], default="top")
+    parser.add_argument("--mode", choices=["top", "rotating", "deep_cut", "mood", "evergreen", "flash"], default="top")
     parser.add_argument("--albums", type=int, default=10, help="Number of full forgotten albums (default: 10)")
     parser.add_argument("--highlights-tracks", type=int, default=None, help="If set, push N tracks/album instead of full albums")
     parser.add_argument("--no-clap-sequence", action="store_true", help="Disable 512-D CLAP album-to-album flow ordering")

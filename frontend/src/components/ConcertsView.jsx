@@ -11,24 +11,44 @@ import {
   RefreshCw,
   ExternalLink,
   Search,
-  MapPin,
   Info,
-  Radar,
   Undo2,
+  CalendarPlus,
+  CheckCircle2,
+  Compass,
 } from "lucide-react";
+
+function buildGCalTemplateUrl(ev) {
+  const dClean = (ev.event_date || "").slice(0, 10).replace(/-/g, "");
+  if (!dClean) return null;
+  const m = (ev.event_time || "20:00").trim().match(/^(\d{1,2})[:.](\d{2})$/);
+  const hh = m ? Number(m[1]) : 20;
+  const mm = m ? Number(m[2]) : 0;
+  const endHh = Math.min(23, hh + 3);
+  const pad = n => String(n).padStart(2, "0");
+  const dates = `${dClean}T${pad(hh)}${pad(mm)}00/${dClean}T${pad(endHh)}${pad(mm)}00`;
+  const title =
+    ev.matched_artist && ev.title && ev.title.toLowerCase() !== ev.matched_artist.toLowerCase()
+      ? `${ev.matched_artist} (${ev.title})`
+      : ev.matched_artist || ev.title || "Concert";
+  const params = new URLSearchParams({
+    action: "TEMPLATE",
+    text: title,
+    dates,
+    ctz: "Europe/Copenhagen",
+    location: `${ev.venue || "Copenhagen"}, Copenhagen`,
+    details:
+      ev.ticket_url || ev.event_url
+        ? `Tickets / Info: ${ev.ticket_url || ev.event_url}\nAdded via Sonic Lake`
+        : "Added via Sonic Lake",
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
 
 function formatMonthHeading(dateStr) {
   if (!dateStr || dateStr.length < 7) return "Date TBA";
   const [y, m] = dateStr.split("-").map(Number);
-  const d = new Date(y, (m || 1) - 1, 1);
-  return d.toLocaleDateString("en-US", { month: "long", year: "numeric" });
-}
-
-function formatMonthShort(ym) {
-  if (!ym || ym.length < 7) return "TBA";
-  const [y, m] = ym.split("-").map(Number);
-  const d = new Date(y, (m || 1) - 1, 1);
-  return d.toLocaleDateString("en-US", { month: "short" });
+  return new Date(y, (m || 1) - 1, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
 }
 
 function formatDayBadge(dateStr) {
@@ -53,50 +73,46 @@ function daysUntilLabel(dateStr) {
   if (diff === 0) return "Tonight!";
   if (diff === 1) return "Tomorrow";
   if (diff < 30) return `in ${diff}d`;
-  const wks = Math.round(diff / 7);
-  return `in ${wks}w`;
+  return `in ${Math.round(diff / 7)}w`;
 }
 
-export default function ConcertsView() {
+export default function ConcertsView({ initialQuery = "", onClearInitialQuery, onJumpToGalaxy }) {
   const [data, setData] = useState(null);
-  const [wishlist, setWishlist] = useState([]);
-  const [activeOnlyWishlist, setActiveOnlyWishlist] = useState(true);
-
-  // Top-level mode: 'calendar' (My Concert Calendar: purchased tickets!) vs 'radar' (Show Discovery!)
-  const [mode, setMode] = useState("radar"); // 'radar' | 'calendar'
-  const [includeInterestedInCal, setIncludeInterestedInCal] = useState(false);
-
-  // Radar sub-filters
-  const [radarFilter, setRadarFilter] = useState("inbox"); // 'inbox' | 'interested' | 'hidden' | 'all_venues'
+  const [filter, setFilter] = useState("mine"); // 'mine' | 'inbox' | 'hidden' | 'all_venues'
   const [venueFilter, setVenueFilter] = useState("");
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [ratingDrafts, setRatingDrafts] = useState({});
+  const [loggingShowId, setLoggingShowId] = useState(null);
 
   async function loadConcerts(includeAll = false) {
-    const qs = new URLSearchParams({ include_all: String(includeAll) });
-    const res = await fetch(`/api/copenhagen-tours?${qs}`).then(r => r.json());
+    const res = await fetch(`/api/copenhagen-tours?include_all=${includeAll}`).then(r => r.json());
     setData(res);
   }
 
   useEffect(() => {
     loadConcerts(false);
-    fetch("/api/listening-lab")
-      .then(r => r.json())
-      .then(d => setWishlist(d?.live_wishlist || []))
-      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (mode === "radar" && radarFilter === "all_venues" && data && !(data.all_events?.length)) {
+    if (initialQuery) {
+      setQuery(initialQuery);
+      setFilter("inbox");
+      onClearInitialQuery?.();
+    }
+  }, [initialQuery]);
+
+  useEffect(() => {
+    if (filter === "all_venues" && data && !(data.all_events?.length)) {
       loadConcerts(true);
     }
-  }, [mode, radarFilter]);
+  }, [filter]);
 
   async function refreshVenues() {
     setRefreshing(true);
     try {
       await fetch("/api/copenhagen-tours/refresh", { method: "POST" });
-      await loadConcerts(mode === "radar" && radarFilter === "all_venues");
+      await loadConcerts(filter === "all_venues");
     } finally {
       setRefreshing(false);
     }
@@ -115,7 +131,29 @@ export default function ConcertsView() {
         event_date: ev.event_date,
       }),
     });
-    await loadConcerts(mode === "radar" && radarFilter === "all_venues");
+    await loadConcerts(filter === "all_venues");
+  }
+
+  async function logAttendedShow(ev) {
+    setLoggingShowId(ev.show_id);
+    const rawRating = ratingDrafts[ev.show_id];
+    const parsedRating = rawRating !== undefined && rawRating !== "" ? Number(rawRating) : null;
+    try {
+      await fetch("/api/concerts/log-attended", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          show_id: ev.show_id,
+          artist: ev.artist || ev.matched_artist,
+          venue: ev.venue || "",
+          event_date: ev.event_date || "",
+          rating: Number.isFinite(parsedRating) ? parsedRating : null,
+        }),
+      });
+      await loadConcerts(filter === "all_venues");
+    } finally {
+      setLoggingShowId(null);
+    }
   }
 
   const isTicketedShow = ev => {
@@ -126,34 +164,26 @@ export default function ConcertsView() {
 
   const counts = useMemo(() => {
     const ms = data?.matches || [];
-    let tickets = 0, inbox = 0, interested = 0, hidden = 0;
+    let mine = 0, tickets = 0, inbox = 0, hidden = 0;
     for (const m of ms) {
       const st = m.rsvp_status;
       if (isTicketedShow(m)) {
         tickets++;
+        mine++;
       } else if (st === "hidden" || st === "cant_go") {
         hidden++;
       } else {
         inbox++;
-        if (st === "interested") interested++;
+        if (st === "interested") mine++;
       }
     }
-    return { tickets, inbox, interested, hidden };
+    return { mine, tickets, inbox, hidden };
   }, [data]);
 
-  const calendarShows = useMemo(() => {
-    if (!data) return [];
-    return (data.matches || []).filter(ev => {
-      if (isTicketedShow(ev)) return true;
-      if (includeInterestedInCal && ev.rsvp_status === "interested") return true;
-      return false;
-    });
-  }, [data, includeInterestedInCal]);
-
-  const radarShows = useMemo(() => {
+  const activeShows = useMemo(() => {
     if (!data) return [];
     const q = query.trim().toLowerCase();
-    if (radarFilter === "all_venues") {
+    if (filter === "all_venues") {
       return (data.all_events || []).filter(ev => {
         if (venueFilter && ev.venue_group !== venueFilter && ev.venue !== venueFilter) return false;
         if (q && !`${ev.title} ${ev.subtitle} ${ev.venue}`.toLowerCase().includes(q)) return false;
@@ -162,23 +192,20 @@ export default function ConcertsView() {
     }
     return (data.matches || []).filter(ev => {
       const st = ev.rsvp_status;
-      // Shows with purchased tickets (or on Google Calendar) live cleanly in My Concert Calendar!
-      if (isTicketedShow(ev)) return false;
-      if (radarFilter === "inbox" && (st === "hidden" || st === "cant_go")) return false;
-      if (radarFilter === "interested" && st !== "interested") return false;
-      if (radarFilter === "hidden" && st !== "hidden" && st !== "cant_go") return false;
+      const locked = isTicketedShow(ev);
+      if (filter === "mine" && !locked && st !== "interested") return false;
+      if (filter === "inbox" && (locked || st === "hidden" || st === "cant_go")) return false;
+      if (filter === "hidden" && st !== "hidden" && st !== "cant_go") return false;
       if (venueFilter && ev.venue_group !== venueFilter && ev.venue !== venueFilter) return false;
       if (q && !`${ev.matched_artist} ${ev.title} ${ev.subtitle} ${ev.venue}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [data, radarFilter, venueFilter, query]);
-
-  const activeList = mode === "calendar" ? calendarShows : radarShows;
+  }, [data, filter, venueFilter, query]);
 
   const groupedByMonth = useMemo(() => {
     const groups = [];
     const map = new Map();
-    for (const ev of activeList) {
+    for (const ev of activeShows) {
       const key = ev.event_date ? ev.event_date.slice(0, 7) : "TBA";
       if (!map.has(key)) {
         const g = { key, heading: formatMonthHeading(ev.event_date), items: [] };
@@ -188,555 +215,426 @@ export default function ConcertsView() {
       map.get(key).items.push(ev);
     }
     return groups;
-  }, [activeList]);
+  }, [activeShows]);
 
-  const calMonthSummary = useMemo(() => {
-    const map = new Map();
-    for (const ev of calendarShows) {
-      if (!ev.event_date) continue;
-      const ym = ev.event_date.slice(0, 7);
-      const entry = map.get(ym) || { ym, tickets: 0, interested: 0 };
-      if (isTicketedShow(ev)) entry.tickets++;
-      else entry.interested++;
-      map.set(ym, entry);
-    }
-    return Array.from(map.values());
-  }, [calendarShows]);
+  function renderShowCard(ev, idx) {
+    const db = formatDayBadge(ev.event_date);
+    const locked = isTicketedShow(ev);
+    const onCal = ev.calendar_status === "on_calendar" || ev.calendar_status === "on_calendar_with_conflict";
+    const isMatched = filter !== "all_venues";
+    const st = ev.rsvp_status;
+    const hasConflict = ev.calendar_status === "conflict" || ev.calendar_status === "on_calendar_with_conflict";
+    const countdown = daysUntilLabel(ev.event_date);
 
-  const visibleWishlist = useMemo(() => {
-    return activeOnlyWishlist ? wishlist.filter(w => !w.ended) : wishlist;
-  }, [wishlist, activeOnlyWishlist]);
+    const cardBorder = locked
+      ? "var(--sl-good-border)"
+      : st === "interested"
+        ? "var(--sl-accent-2-border)"
+        : "var(--sl-border)";
+
+    const tierBadge =
+      ev.match_tier === "wishlist"
+        ? { label: `NEVER SEEN LIVE · ${ev.plays}p`, bg: "var(--sl-accent-soft)", fg: "var(--sl-accent)", bd: "var(--sl-accent-border)" }
+        : ev.match_tier === "favorite"
+          ? { label: `FAVORITE · ${ev.plays}p`, bg: "var(--sl-accent-2-soft)", fg: "var(--sl-accent-2)", bd: "var(--sl-accent-2-border)" }
+          : ev.match_tier === "unheard_rec"
+            ? { label: "UNHEARD CRATE REC", bg: "var(--sl-good-soft)", fg: "var(--sl-good)", bd: "var(--sl-good-border)" }
+            : ev.match_tier === "heard"
+              ? { label: `HEARD · ${ev.plays}p`, bg: "var(--sl-info-soft)", fg: "var(--sl-info)", bd: "var(--sl-info-border)" }
+              : null;
+
+    return (
+      <div
+        key={ev.show_id || `${ev.venue}-${ev.event_date}-${idx}`}
+        className="sl-panel p-3.5 flex flex-col justify-between gap-2.5 transition"
+        style={{
+          borderColor: cardBorder,
+          borderStyle: !locked && filter === "mine" ? "dashed" : "solid",
+          opacity: st === "cant_go" || st === "hidden" ? 0.65 : 1,
+        }}
+      >
+        <div className="flex gap-3">
+          <div
+            className="w-12 shrink-0 rounded-lg border flex flex-col items-center justify-center py-1.5 text-center"
+            style={{
+              background: locked ? "var(--sl-good-soft)" : "var(--sl-surface-2)",
+              borderColor: locked ? "var(--sl-good-border)" : "var(--sl-border)",
+            }}
+          >
+            <span className="text-[10px] sl-mono uppercase leading-none" style={{ color: locked ? "var(--sl-good)" : "var(--sl-accent)" }}>
+              {db.mon}
+            </span>
+            <span className="text-base font-bold sl-mono leading-tight mt-0.5">{db.day}</span>
+            <span className="text-[9px] sl-mono sl-muted leading-none">{db.dow}</span>
+          </div>
+
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="sl-display text-base font-semibold truncate" title={ev.matched_artist || ev.title}>
+                  {ev.matched_artist || ev.title}
+                </div>
+                {isMatched && ev.title && ev.title.toLowerCase() !== (ev.matched_artist || "").toLowerCase() && (
+                  <div className="text-[11px] sl-muted truncate" title={ev.title}>
+                    Bill: {ev.title}
+                  </div>
+                )}
+                {ev.subtitle && (
+                  <div className="text-[11px] sl-muted truncate" title={ev.subtitle}>
+                    Support: {ev.subtitle}
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-col items-end gap-1 shrink-0">
+                <span
+                  className="text-[10px] sl-mono px-1.5 py-0.5 rounded max-w-[135px] truncate"
+                  style={{ background: "var(--sl-surface-2)", border: "1px solid var(--sl-border)" }}
+                >
+                  {ev.venue}
+                </span>
+                <div className="flex items-center gap-1.5 sl-mono text-[10px] sl-muted">
+                  {ev.event_time && <span>{ev.event_time}</span>}
+                  {countdown && <span style={{ color: "var(--sl-accent-2)" }}>{countdown}</span>}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              {locked && (
+                <span
+                  className="text-[10px] sl-mono px-1.5 py-0 rounded"
+                  style={{ background: "var(--sl-good-soft)", color: "var(--sl-good)", border: "1px solid var(--sl-good-border)" }}
+                >
+                  {onCal ? "On Google Calendar" : "Ticket Confirmed"}
+                </span>
+              )}
+              {tierBadge && (
+                <span
+                  className="text-[10px] sl-mono px-1.5 py-0 rounded border"
+                  style={{ background: tierBadge.bg, color: tierBadge.fg, borderColor: tierBadge.bd }}
+                >
+                  {tierBadge.label}
+                </span>
+              )}
+              {ev.ticket_status === "sold_out" && (
+                <span className="text-[10px] sl-mono px-1.5 py-0 rounded border" style={{ background: "var(--sl-bad-soft)", color: "var(--sl-bad)", borderColor: "var(--sl-bad-border)" }}>
+                  Sold Out
+                </span>
+              )}
+              {ev.ticket_status === "few_tickets" && (
+                <span className="text-[10px] sl-mono px-1.5 py-0 rounded border" style={{ background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)", borderColor: "var(--sl-accent-2-border)" }}>
+                  Few Tickets
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Google Calendar Conflicts, Quiet FYI Notes & Same-Night Clashes */}
+        <div className="space-y-1 text-[11px]">
+          {hasConflict && ev.calendar_conflicts?.length > 0 && (
+            <div
+              className="flex items-center gap-1.5 px-2 py-1 rounded border"
+              style={{ background: "var(--sl-bad-soft)", borderColor: "var(--sl-bad-border)", color: "var(--sl-bad)" }}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                Calendar:{" "}
+                {ev.calendar_conflicts
+                  .map(c => `${c.title}${c.all_day ? " (all day)" : c.start_time ? ` (${c.start_time})` : ""} [${c.calendar}]`)
+                  .join(" · ")}
+              </span>
+            </div>
+          )}
+
+          {ev.calendar_status === "free" && (
+            <div className="flex items-center gap-1.5 text-[10px] sl-mono sl-muted px-0.5">
+              <Calendar className="w-3 h-3" style={{ color: "var(--sl-good)" }} /> Evening free
+              {ev.calendar_notes?.length > 0 && <span className="truncate">· FYI: {ev.calendar_notes.map(n => n.title).join(", ")}</span>}
+            </div>
+          )}
+
+          {ev.calendar_status !== "free" && ev.calendar_notes?.length > 0 && (
+            <div className="flex items-center gap-1.5 text-[10px] sl-mono sl-muted px-0.5">
+              <Info className="w-3 h-3 shrink-0" />
+              <span className="truncate">Note: {ev.calendar_notes.map(n => `${n.title} [${n.calendar}]`).join(" · ")}</span>
+            </div>
+          )}
+
+          {isMatched && ev.same_night_clashes?.length > 0 && (
+            <div
+              className="flex items-center gap-1.5 px-2 py-1 rounded border"
+              style={{ background: "var(--sl-accent-2-soft)", borderColor: "var(--sl-accent-2-border)", color: "var(--sl-accent-2)" }}
+            >
+              <Zap className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                Same night:{" "}
+                {ev.same_night_clashes
+                  .map(c => `${c.matched_artist} (${c.venue})${c.rsvp_status === "ticket" || c.on_calendar ? " 🎟" : ""}`)
+                  .join(" · ")}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Footer RSVP & Links */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t sl-divider text-[11px]">
+          {locked ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {ev.rsvp_status === "ticket" ? (
+                <button
+                  onClick={() => setRsvp(ev, "clear")}
+                  className="flex items-center gap-1 sl-muted hover:text-[var(--sl-text)]"
+                  title="Move back to Radar Inbox"
+                >
+                  <Undo2 className="w-3 h-3" /> Back to Radar
+                </button>
+              ) : (
+                <span className="text-[10px] sl-mono" style={{ color: "var(--sl-good)" }}>
+                  Synced from {ev.calendar_match?.calendar || "Google"} Calendar
+                </span>
+              )}
+              {!onCal && ev.event_date && (
+                <a
+                  href={buildGCalTemplateUrl(ev)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="sl-btn-ghost flex items-center gap-1 px-2 py-0.5 text-[10px]"
+                  style={{ color: "var(--sl-good)", borderColor: "var(--sl-good-border)" }}
+                  title="Add event to Google Calendar (Europe/Copenhagen)"
+                >
+                  <CalendarPlus className="w-3 h-3" /> + Google Cal
+                </a>
+              )}
+            </div>
+          ) : isMatched ? (
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setRsvp(ev, "ticket")}
+                className="sl-btn-ghost flex items-center gap-1 px-2 py-1 hover:text-[var(--sl-good)]"
+                title="Bought ticket"
+              >
+                <Ticket className="w-3 h-3" /> Ticket
+              </button>
+              <button
+                onClick={() => setRsvp(ev, "interested")}
+                className="flex items-center gap-1 px-2 py-1 rounded border transition"
+                style={
+                  st === "interested"
+                    ? { background: "var(--sl-accent-2)", borderColor: "var(--sl-accent-2)", color: "#14110F", fontWeight: 600 }
+                    : { background: "var(--sl-surface-2)", borderColor: "var(--sl-border)", color: "var(--sl-text-soft)" }
+                }
+                title="Interested"
+              >
+                <Star className="w-3 h-3" />
+              </button>
+              <button
+                onClick={() => setRsvp(ev, "cant_go")}
+                className="flex items-center gap-1 px-2 py-1 rounded border transition"
+                style={
+                  st === "cant_go"
+                    ? { background: "var(--sl-bad)", borderColor: "var(--sl-bad)", color: "#fff" }
+                    : { background: "var(--sl-surface-2)", borderColor: "var(--sl-border)", color: "var(--sl-muted)" }
+                }
+                title="Can't go"
+              >
+                <Ban className="w-3 h-3" />
+              </button>
+              <button
+                onClick={() => setRsvp(ev, "hidden")}
+                className="flex items-center gap-1 px-2 py-1 rounded border transition"
+                style={
+                  st === "hidden"
+                    ? { background: "var(--sl-surface-hover)", borderColor: "var(--sl-border-strong)", color: "var(--sl-text)" }
+                    : { background: "var(--sl-surface-2)", borderColor: "var(--sl-border)", color: "var(--sl-muted)" }
+                }
+                title="Hide"
+              >
+                <EyeOff className="w-3 h-3" />
+              </button>
+            </div>
+          ) : (
+            <span className="text-[10px] sl-mono sl-muted">{ev.genre || "Copenhagen"}</span>
+          )}
+
+          <div className="flex items-center gap-1">
+            {isMatched && onJumpToGalaxy && ev.matched_artist && (
+              <button
+                onClick={() => onJumpToGalaxy(ev.matched_artist)}
+                className="sl-btn-ghost p-1 hover:text-[var(--sl-accent)]"
+                title={`Locate ${ev.matched_artist} in Galaxy`}
+              >
+                <Compass className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <a
+              href={ev.ticket_url || ev.event_url}
+              target="_blank"
+              rel="noreferrer"
+              className="sl-btn-ghost flex items-center gap-1 px-2.5 py-1 font-medium"
+              style={{ color: "var(--sl-accent)" }}
+            >
+              {locked ? "Info" : "Tickets"} <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
-      {/* Top Mode Switcher: My Concert Calendar vs Show Radar */}
+      {/* Unified Top Status Strip + Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 rounded-lg bg-[#111622] border border-slate-800 p-1 text-xs">
-          <button
-            onClick={() => setMode("calendar")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium transition ${
-              mode === "calendar" ? "bg-emerald-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Ticket className="w-3.5 h-3.5" /> My Concert Calendar
-            <span className={`text-[10px] font-mono px-1.5 py-0 rounded-full ${
-              mode === "calendar" ? "bg-emerald-950/70 text-emerald-100" : "bg-emerald-500/15 text-emerald-300"
-            }`}>
-              {counts.tickets}
-            </span>
-          </button>
-          <button
-            onClick={() => setMode("radar")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium transition ${
-              mode === "radar" ? "bg-pink-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Radar className="w-3.5 h-3.5" /> Show Radar
-            <span className={`text-[10px] font-mono px-1.5 py-0 rounded-full ${
-              mode === "radar" ? "bg-pink-950/70 text-pink-100" : "bg-pink-500/15 text-pink-300"
-            }`}>
-              {counts.inbox}
-            </span>
-          </button>
+        <div className="sl-pill-bar flex flex-wrap items-center gap-1 p-1 text-xs">
+          {[
+            ["mine", `Mine (${counts.mine})`, "good"],
+            ["inbox", `Radar Inbox (${counts.inbox})`, "accent"],
+            ["hidden", `Hidden (${counts.hidden})`, "muted"],
+            ["all_venues", `All Venues (${data?.all_count || 0})`, "muted"],
+          ].map(([k, lbl, tone]) => {
+            const active = filter === k;
+            const activeStyle =
+              tone === "good"
+                ? { background: "var(--sl-good)", color: "var(--sl-good-fg)" }
+                : tone === "accent"
+                  ? { background: "var(--sl-accent)", color: "var(--sl-accent-fg)" }
+                  : { background: "var(--sl-surface-2)", color: "var(--sl-text)" };
+            return (
+              <button
+                key={k}
+                onClick={() => setFilter(k)}
+                className="px-3 py-1.5 rounded font-medium transition"
+                style={active ? activeStyle : { color: "var(--sl-muted)" }}
+              >
+                {lbl}
+              </button>
+            );
+          })}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <select
+            value={venueFilter}
+            onChange={e => setVenueFilter(e.target.value)}
+            className="sl-input text-xs px-2.5 py-1.5"
+          >
+            <option value="">All Venues ({data?.venues?.length || 0})</option>
+            {(data?.venues || []).map(v => (
+              <option key={v.name} value={v.name}>
+                {v.name} ({v.count})
+              </option>
+            ))}
+          </select>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 sl-muted absolute left-2.5 top-2" />
+            <input
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Filter artist or venue..."
+              className="sl-input text-xs pl-8 pr-3 py-1.5 w-44"
+            />
+          </div>
+
           {data?.calendar_synced_at && (
-            <span className="text-[11px] font-mono px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 text-slate-400 flex items-center gap-1.5">
-              <CalendarCheck className="w-3.5 h-3.5 text-emerald-400" />
-              Google Calendar synced {data.calendar_synced_at.slice(0, 10)}
+            <span className="text-[11px] sl-mono sl-muted hidden xl:flex items-center gap-1 px-1">
+              <CalendarCheck className="w-3.5 h-3.5" style={{ color: "var(--sl-good)" }} />
+              GCal {data.calendar_synced_at.slice(5, 10)}
             </span>
           )}
+
           <button
             onClick={refreshVenues}
             disabled={refreshing}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-pink-500/40 bg-pink-500/10 hover:bg-pink-500/20 disabled:opacity-50 text-pink-200 font-medium transition"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded font-medium transition disabled:opacity-50"
+            style={{ border: "1px solid var(--sl-accent-border)", background: "var(--sl-accent-soft)", color: "var(--sl-accent)" }}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
-            {refreshing ? "Scanning 48 Venues..." : "Refresh Shows"}
+            {refreshing ? "Scanning..." : "Refresh Shows"}
           </button>
         </div>
       </div>
 
-      {/* Mode A: MY CONCERT CALENDAR */}
-      {mode === "calendar" ? (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-emerald-500/25 bg-[#111622] p-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-semibold flex items-center gap-2">
-                <CalendarCheck className="w-4 h-4 text-emerald-400" /> My Concert Calendar
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Every show you&apos;ve marked <strong>Ticket</strong> (plus shows already detected on your Google Calendars) moves right here.
-              </p>
-            </div>
-            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeInterestedInCal}
-                onChange={e => setIncludeInterestedInCal(e.target.checked)}
-                className="accent-amber-500"
-              />
-              Overlay ⭐ Interested shows ({counts.interested})
-            </label>
+      {/* Post-Gig Seen Live Check-In Banner */}
+      {data?.past_unlogged?.length > 0 && (
+        <div
+          className="sl-panel p-3.5 space-y-2 text-xs"
+          style={{ borderColor: "var(--sl-accent-2-border)", background: "var(--sl-accent-2-soft)" }}
+        >
+          <div className="flex items-center gap-2 font-medium" style={{ color: "var(--sl-accent-2)" }}>
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>Post-Gig Check-In — mark attended shows Seen Live ✓:</span>
           </div>
-
-          {/* Month Count Strip */}
-          {calMonthSummary.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              {calMonthSummary.map(m => (
-                <div key={m.ym} className="px-3 py-1.5 rounded-lg bg-[#111622] border border-slate-800 flex items-center gap-2 font-mono">
-                  <span className="text-slate-300">{formatMonthShort(m.ym)} {m.ym.slice(2, 4)}</span>
-                  {m.tickets > 0 && (
-                    <span className="text-[11px] px-1.5 py-0 rounded bg-emerald-500/20 text-emerald-300">
-                      {m.tickets} 🎟
-                    </span>
-                  )}
-                  {m.interested > 0 && (
-                    <span className="text-[11px] px-1.5 py-0 rounded bg-amber-500/20 text-amber-300">
-                      +{m.interested} ⭐
-                    </span>
-                  )}
+          <div className="space-y-1.5">
+            {data.past_unlogged.map(ev => (
+              <div key={ev.show_id} className="sl-panel-sub px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="font-semibold">{ev.artist}</span>
+                  <span className="sl-muted">
+                    {" "}
+                    · {ev.venue} · {ev.event_date}
+                  </span>
                 </div>
-              ))}
-            </div>
-          )}
+                <div className="flex items-center gap-2 shrink-0">
+                  <select
+                    value={ratingDrafts[ev.show_id] ?? ""}
+                    onChange={e => setRatingDrafts(prev => ({ ...prev, [ev.show_id]: e.target.value }))}
+                    className="sl-input text-[11px] px-2 py-1"
+                  >
+                    <option value="">Rating (opt.)</option>
+                    {[10, 9.5, 9, 8.5, 8, 7.5, 7, 6, 5].map(r => (
+                      <option key={r} value={r}>
+                        {r}/10
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    disabled={loggingShowId === ev.show_id}
+                    onClick={() => logAttendedShow(ev)}
+                    className="sl-btn-good px-2.5 py-1 text-[11px] flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    {loggingShowId === ev.show_id ? "Saving..." : "Seen Live ✓"}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
-          {!groupedByMonth.length ? (
-            <div className="rounded-xl border border-slate-800 bg-[#111622] py-16 text-center space-y-2">
-              <p className="text-sm text-slate-300">Your Concert Calendar is empty right now.</p>
-              <p className="text-xs text-slate-500">
-                Switch to <strong>Show Radar</strong> and click <strong>Ticket</strong> on any gig you&apos;re going to — it&apos;ll move straight here.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-5">
-              {groupedByMonth.map(group => (
-                <section key={group.key} className="space-y-2.5">
-                  <div className="flex items-center gap-2 px-1">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300/90">{group.heading}</h3>
-                    <span className="text-[10px] font-mono text-slate-500">({group.items.length})</span>
-                    <div className="flex-1 h-px bg-slate-800/80" />
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {group.items.map(ev => {
-                      const db = formatDayBadge(ev.event_date);
-                      const locked = isTicketedShow(ev);
-                      const onCal = ev.calendar_status === "on_calendar" || ev.calendar_status === "on_calendar_with_conflict";
-                      const countdown = daysUntilLabel(ev.event_date);
-
-                      return (
-                        <div
-                          key={ev.show_id}
-                          className={`rounded-xl border p-4 flex flex-col justify-between gap-3 transition ${
-                            locked
-                              ? "border-emerald-500/50 bg-emerald-950/15"
-                              : "border-amber-500/40 border-dashed bg-amber-950/10"
-                          }`}
-                        >
-                          <div className="flex gap-3">
-                            <div className={`w-13 px-2 shrink-0 rounded-lg border flex flex-col items-center justify-center py-1.5 text-center ${
-                              locked ? "bg-emerald-950/50 border-emerald-500/40" : "bg-slate-950 border-amber-500/30"
-                            }`}>
-                              <span className="text-[10px] font-mono uppercase text-emerald-300 leading-none">{db.mon}</span>
-                              <span className="text-lg font-bold font-mono text-white leading-tight mt-0.5">{db.day}</span>
-                              <span className="text-[9px] font-mono text-slate-400 leading-none">{db.dow}</span>
-                            </div>
-
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="text-sm font-semibold text-white truncate">{ev.matched_artist}</div>
-                                {countdown && (
-                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-cyan-300 shrink-0">
-                                    {countdown}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-xs text-slate-300 flex items-center gap-1.5">
-                                <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
-                                <span className="truncate">{ev.venue}</span>
-                                {ev.event_time && <span className="font-mono text-slate-400">· {ev.event_time}</span>}
-                              </div>
-                              {ev.subtitle && (
-                                <div className="text-[11px] text-slate-400 truncate">Support: {ev.subtitle}</div>
-                              )}
-                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                {locked ? (
-                                  <span className="text-[10px] font-mono px-1.5 py-0 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-500/40">
-                                    {onCal ? "On Google Calendar" : "Ticket Confirmed"}
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] font-mono px-1.5 py-0 rounded bg-amber-500/15 text-amber-200 border border-amber-500/40">
-                                    Tentative · Interested
-                                  </span>
-                                )}
-                                {ev.plays > 0 && (
-                                  <span className="text-[10px] font-mono text-slate-400">{ev.plays}p</span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          {ev.calendar_conflicts?.length > 0 && (
-                            <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200">
-                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
-                              <span className="truncate">
-                                Also on calendar: {ev.calendar_conflicts.map(c => c.title).join(" · ")}
-                              </span>
-                            </div>
-                          )}
-
-                          {ev.calendar_notes?.length > 0 && (
-                            <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 px-0.5">
-                              <Info className="w-3 h-3 text-slate-500 shrink-0" />
-                              <span className="truncate">
-                                Note: {ev.calendar_notes.map(n => `${n.title} [${n.calendar}]`).join(" · ")}
-                              </span>
-                            </div>
-                          )}
-
-                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
-                            {locked ? (
-                              ev.rsvp_status === "ticket" ? (
-                                <button
-                                  onClick={() => setRsvp(ev, "clear")}
-                                  className="flex items-center gap-1 text-slate-400 hover:text-slate-200"
-                                  title="Move back to Show Radar"
-                                >
-                                  <Undo2 className="w-3 h-3" /> Move back to Radar
-                                </button>
-                              ) : (
-                                <span className="text-[10px] font-mono text-emerald-400/80">
-                                  Synced from {ev.calendar_match?.calendar || "Google"} Calendar
-                                </span>
-                              )
-                            ) : (
-                              <button
-                                onClick={() => setRsvp(ev, "ticket")}
-                                className="flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
-                              >
-                                <Ticket className="w-3 h-3" /> Confirm Ticket
-                              </button>
-                            )}
-                            <a
-                              href={ev.event_url || ev.ticket_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="flex items-center gap-1 text-slate-300 hover:text-white"
-                            >
-                              Show Info <ExternalLink className="w-3 h-3" />
-                            </a>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              ))}
-            </div>
+      {/* Compact Chronological Monthly List View */}
+      {!data ? (
+        <div className="sl-panel py-16 text-center text-xs sl-muted">Loading Copenhagen concert radar...</div>
+      ) : !groupedByMonth.length ? (
+        <div className="sl-panel py-16 text-center space-y-2">
+          <p className="text-sm">No concerts match this view.</p>
+          {filter === "mine" && (
+            <p className="text-xs sl-muted">
+              Switch to <strong>Radar Inbox</strong> and click <strong>Ticket</strong> or <strong>★</strong> on any gig to track it here.
+            </p>
           )}
         </div>
       ) : (
-        /* Mode B: SHOW RADAR (Un-ticketed Discovery) */
-        <div className="space-y-4">
-          {/* Filter & Search Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#111622] px-4 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[
-                ["inbox", `Radar Inbox (${counts.inbox})`],
-                ["interested", `⭐ Interested (${counts.interested})`],
-                ["hidden", `Can't Go / Hidden (${counts.hidden})`],
-                ["all_venues", `All 48 Venues (${data?.all_count || 0})`],
-              ].map(([k, lbl]) => (
-                <button
-                  key={k}
-                  onClick={() => setRadarFilter(k)}
-                  className={`px-2.5 py-1 rounded-md border transition ${
-                    radarFilter === k
-                      ? k === "interested"
-                        ? "bg-amber-600 border-amber-500 text-white"
-                        : "bg-pink-600 border-pink-500 text-white"
-                      : "bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700"
-                  }`}
+        <div className="space-y-5">
+          {groupedByMonth.map(group => (
+            <section key={group.key} className="space-y-2.5">
+              <div className="flex items-center gap-2 px-1">
+                <h3
+                  className="sl-mono text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: filter === "mine" ? "var(--sl-good)" : "var(--sl-accent)" }}
                 >
-                  {lbl}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={venueFilter}
-                onChange={e => setVenueFilter(e.target.value)}
-                className="text-xs px-2.5 py-1.5 rounded-md bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none focus:border-pink-500"
-              >
-                <option value="">All Venues ({data?.venues?.length || 0})</option>
-                {(data?.venues || []).map(v => (
-                  <option key={v.name} value={v.name}>
-                    {v.name} ({v.count})
-                  </option>
-                ))}
-              </select>
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
-                <input
-                  value={query}
-                  onChange={e => setQuery(e.target.value)}
-                  placeholder="Filter artist or venue..."
-                  className="text-xs pl-8 pr-3 py-1.5 rounded-md bg-slate-950 border border-slate-800 text-slate-100 w-48 focus:outline-none focus:border-pink-500"
-                />
+                  {group.heading}
+                </h3>
+                <span className="text-[10px] sl-mono sl-muted">({group.items.length})</span>
+                <div className="flex-1 h-px" style={{ background: "var(--sl-border)" }} />
               </div>
-            </div>
-          </div>
-
-          {/* 2-Column Layout: Month-Grouped Radar (9 cols) + Touring Wishlist (3 cols) */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-            <div className="lg:col-span-9 space-y-5">
-              {!data ? (
-                <div className="py-16 text-center text-xs text-slate-400">Loading Copenhagen concert radar...</div>
-              ) : !groupedByMonth.length ? (
-                <div className="rounded-xl border border-slate-800 bg-[#111622] py-14 text-center text-xs text-slate-400">
-                  No concerts in this view right now.
-                </div>
-              ) : (
-                groupedByMonth.map(group => (
-                  <section key={group.key} className="space-y-2.5">
-                    <div className="flex items-center gap-2 px-1">
-                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{group.heading}</h3>
-                      <span className="text-[10px] font-mono text-slate-500">({group.items.length})</span>
-                      <div className="flex-1 h-px bg-slate-800/80" />
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {group.items.map((ev, idx) => {
-                        const db = formatDayBadge(ev.event_date);
-                        const isMatched = radarFilter !== "all_venues";
-                        const st = ev.rsvp_status;
-                        const hasConflict = ev.calendar_status === "conflict" || ev.calendar_status === "on_calendar_with_conflict";
-
-                        const borderCls = st === "interested"
-                          ? "border-amber-500/50 bg-amber-950/10"
-                          : st === "cant_go" || st === "hidden"
-                            ? "border-slate-800/60 bg-slate-950/50 opacity-65"
-                            : "border-slate-800 bg-[#111622] hover:border-slate-700";
-
-                        const tierBadge =
-                          ev.match_tier === "wishlist"
-                            ? { label: `NEVER SEEN LIVE · ${ev.plays}p`, cls: "bg-pink-500/15 text-pink-300 border-pink-500/35" }
-                            : ev.match_tier === "favorite"
-                              ? { label: `FAVORITE · ${ev.plays}p`, cls: "bg-amber-500/15 text-amber-300 border-amber-500/35" }
-                              : ev.match_tier === "unheard_rec"
-                                ? { label: "UNHEARD CRATE REC", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35" }
-                                : ev.match_tier === "heard"
-                                  ? { label: `HEARD · ${ev.plays}p`, cls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/35" }
-                                  : null;
-
-                        return (
-                          <div key={ev.show_id || `${ev.venue}-${ev.event_date}-${idx}`} className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 transition ${borderCls}`}>
-                            <div className="flex gap-3">
-                              <div className="w-12 shrink-0 rounded-lg bg-slate-950 border border-slate-800 flex flex-col items-center justify-center py-1.5 text-center">
-                                <span className="text-[10px] font-mono uppercase text-cyan-400 leading-none">{db.mon}</span>
-                                <span className="text-base font-bold font-mono text-slate-100 leading-tight mt-0.5">{db.day}</span>
-                                <span className="text-[9px] font-mono text-slate-500 leading-none">{db.dow}</span>
-                              </div>
-
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="min-w-0">
-                                    <div className="text-sm font-semibold text-slate-100 truncate" title={ev.matched_artist || ev.title}>
-                                      {ev.matched_artist || ev.title}
-                                    </div>
-                                    {isMatched && ev.title && ev.title.toLowerCase() !== (ev.matched_artist || "").toLowerCase() && (
-                                      <div className="text-[11px] text-slate-400 truncate" title={ev.title}>
-                                        Bill: {ev.title}
-                                      </div>
-                                    )}
-                                    {ev.subtitle && (
-                                      <div className="text-[11px] text-slate-400 truncate" title={ev.subtitle}>
-                                        Support: {ev.subtitle}
-                                      </div>
-                                    )}
-                                  </div>
-                                  <div className="flex flex-col items-end gap-1 shrink-0">
-                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200 max-w-[130px] truncate">
-                                      {ev.venue}
-                                    </span>
-                                    {ev.event_time && (
-                                      <span className="text-[10px] font-mono text-slate-500">{ev.event_time}</span>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                                  {tierBadge && (
-                                    <span className={`text-[10px] font-mono px-1.5 py-0 rounded border ${tierBadge.cls}`}>
-                                      {tierBadge.label}
-                                    </span>
-                                  )}
-                                  {ev.ticket_status === "sold_out" && (
-                                    <span className="text-[10px] font-mono px-1.5 py-0 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35">
-                                      Sold Out
-                                    </span>
-                                  )}
-                                  {ev.ticket_status === "few_tickets" && (
-                                    <span className="text-[10px] font-mono px-1.5 py-0 rounded bg-amber-500/15 text-amber-200 border border-amber-500/35">
-                                      Few Tickets
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* Google Calendar + Non-Blocking Notes + Same-Night Clashes */}
-                            <div className="space-y-1 text-[11px]">
-                              {hasConflict && ev.calendar_conflicts?.length > 0 && (
-                                <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-rose-500/10 border border-rose-500/30 text-rose-200">
-                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
-                                  <span className="truncate">
-                                    Calendar:{" "}
-                                    {ev.calendar_conflicts
-                                      .map(c => `${c.title}${c.all_day ? " (all day)" : c.start_time ? ` (${c.start_time})` : ""} [${c.calendar}]`)
-                                      .join(" · ")}
-                                  </span>
-                                </div>
-                              )}
-
-                              {ev.calendar_status === "free" && (
-                                <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-500 px-0.5">
-                                  <Calendar className="w-3 h-3 text-emerald-500/70" /> Evening free
-                                  {ev.calendar_notes?.length > 0 && (
-                                    <span className="text-slate-500 truncate">
-                                      · FYI: {ev.calendar_notes.map(n => n.title).join(", ")}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-
-                              {isMatched && ev.same_night_clashes?.length > 0 && (
-                                <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-200">
-                                  <Zap className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                                  <span className="truncate">
-                                    Same night:{" "}
-                                    {ev.same_night_clashes
-                                      .map(c => `${c.matched_artist} (${c.venue})${c.rsvp_status === "ticket" || c.on_calendar ? " 🎟" : ""}`)
-                                      .join(" · ")}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Actions / RSVP Footer */}
-                            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-800/80 text-[11px]">
-                              {isMatched ? (
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    onClick={() => setRsvp(ev, "ticket")}
-                                    className="flex items-center gap-1 px-2 py-1 rounded border border-slate-800 bg-slate-900/90 text-slate-300 hover:border-emerald-500/70 hover:bg-emerald-500/15 hover:text-emerald-200 transition"
-                                    title="Bought ticket — moves show to My Concert Calendar!"
-                                  >
-                                    <Ticket className="w-3 h-3" /> Ticket
-                                  </button>
-                                  <button
-                                    onClick={() => setRsvp(ev, "interested")}
-                                    className={`flex items-center gap-1 px-2 py-1 rounded border transition ${
-                                      st === "interested"
-                                        ? "bg-amber-600 border-amber-400 text-white font-medium"
-                                        : "border-slate-800 bg-slate-900/90 text-slate-300 hover:border-amber-500/60 hover:text-amber-200"
-                                    }`}
-                                    title="Interested"
-                                  >
-                                    <Star className="w-3 h-3" />
-                                  </button>
-                                  <button
-                                    onClick={() => setRsvp(ev, "cant_go")}
-                                    className={`flex items-center gap-1 px-2 py-1 rounded border transition ${
-                                      st === "cant_go"
-                                        ? "bg-rose-700 border-rose-500 text-white font-medium"
-                                        : "border-slate-800 bg-slate-900/90 text-slate-400 hover:border-rose-500/60 hover:text-rose-200"
-                                    }`}
-                                    title="Can't go (clash / busy)"
-                                  >
-                                    <Ban className="w-3 h-3" />
-                                  </button>
-                                  <button
-                                    onClick={() => setRsvp(ev, "hidden")}
-                                    className={`flex items-center gap-1 px-2 py-1 rounded border transition ${
-                                      st === "hidden"
-                                        ? "bg-slate-700 border-slate-500 text-white"
-                                        : "border-slate-800 bg-slate-900/90 text-slate-500 hover:text-slate-200"
-                                    }`}
-                                    title="Not interested / Hide"
-                                  >
-                                    <EyeOff className="w-3 h-3" />
-                                  </button>
-                                </div>
-                              ) : (
-                                <span className="text-[10px] font-mono text-slate-500">{ev.genre || "Copenhagen"}</span>
-                              )}
-
-                              <a
-                                href={ev.ticket_url || ev.event_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 border border-slate-700 hover:border-pink-500/60 text-pink-300 hover:text-pink-200 font-medium"
-                              >
-                                Tickets <ExternalLink className="w-3 h-3" />
-                              </a>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ))
-              )}
-            </div>
-
-            {/* Right Side Rail: Touring-Only Live Wishlist */}
-            <aside className="lg:col-span-3 rounded-xl border border-slate-800 bg-[#111622] p-4 space-y-2.5 lg:sticky lg:top-20">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">Live Wishlist</h3>
-                <button
-                  onClick={() => setActiveOnlyWishlist(v => !v)}
-                  className={`text-[10px] font-mono px-2 py-0.5 rounded border transition ${
-                    activeOnlyWishlist
-                      ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
-                      : "border-slate-700 bg-slate-900 text-slate-400"
-                  }`}
-                  title="Hide disbanded bands & deceased artists"
-                >
-                  {activeOnlyWishlist ? "Touring Only" : "All Acts"}
-                </button>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {group.items.map((ev, idx) => renderShowCard(ev, idx))}
               </div>
-              <p className="text-[11px] text-slate-400">
-                Most-played artists you&apos;ve never seen live yet.
-              </p>
-              <div className="max-h-[620px] overflow-y-auto space-y-1.5 pr-1 text-xs">
-                {visibleWishlist.slice(0, 40).map(w => (
-                  <div
-                    key={w.artist}
-                    className={`p-2 rounded-lg border flex items-center justify-between gap-2 ${
-                      w.ended ? "bg-slate-950/60 border-slate-800/60 opacity-60" : "bg-slate-900/70 border-slate-800"
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium truncate flex items-center gap-1.5">
-                        <span className="truncate">{w.artist}</span>
-                        {w.ended && (
-                          <span className="text-[9px] font-mono px-1 rounded bg-slate-800 text-slate-400 shrink-0">
-                            {w.artist_type === "Person" ? "Deceased" : "Ended"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] font-mono text-slate-500">{w.span} · {w.albums} albums</div>
-                    </div>
-                    <span className="font-mono text-pink-400 text-[11px] shrink-0">{w.plays}p</span>
-                  </div>
-                ))}
-              </div>
-            </aside>
-          </div>
+            </section>
+          ))}
         </div>
       )}
     </div>

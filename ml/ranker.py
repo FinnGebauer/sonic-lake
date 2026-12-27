@@ -35,6 +35,7 @@ if str(ROOT / "pipelines") not in sys.path:
 if str(ROOT / "backend" / "app") not in sys.path:
     sys.path.insert(0, str(ROOT / "backend" / "app"))
 
+from album_filters import is_non_studio_album, is_rerelease_title  # noqa: E402
 from text_norm import norm_text  # noqa: E402
 import state_store  # noqa: E402
 
@@ -47,11 +48,11 @@ TWINS_PATH = ML_DIR / "tower_e_taste_twins.parquet"
 MODEL_ID = "laion/clap-htsat-unfused"
 # Calibrated strictly on 2023–2024 temporal validation split (train <= 2022) in ml/eval.py --calibrate
 DEFAULT_TOWER_WEIGHTS: list[tuple[str, float]] = [
-    ("clap_score", 0.25),
+    ("clap_score", 0.30),
     ("ppr_score", 0.30),
     ("tag_score", 0.15),
-    ("i2v_score", 0.15),
-    ("twin_score", 0.15),
+    ("i2v_score", 0.05),
+    ("twin_score", 0.20),
 ]
 # Brand-new artist mode (calibrated on 2023–2024 Cold-Start Val split; Session Item2Vec is naturally silent)
 COLD_START_TOWER_WEIGHTS: list[tuple[str, float]] = [
@@ -114,11 +115,22 @@ def load_towers() -> dict:
     return data
 
 
+ARCHETYPE_ANCHOR_MULT: dict[str, float] = {
+    "Evergreen Classic": 1.40,
+    "Slow-Burn Grower": 1.20,
+    "Solid Rotation": 1.00,
+    "Flash-in-the-Pan": 0.75,
+    "Single-Track Obsession": 0.60,
+}
+
+
 def load_favorite_profiles(con: duckdb.DuckDBPyConnection, towers: dict, max_year: int | None = None) -> dict:
-    """Extract Finn's top MusicDB Favorites + high-engagement albums for k-NN CLAP & Item2Vec queries."""
+    """Extract Finn's top MusicDB Favorites + high-engagement albums for k-NN CLAP & Item2Vec queries,
+    weighted by album obsession durability (Evergreen Classic > Slow-Burn Grower > Solid Rotation > Flash-in-the-Pan)."""
     yr_clause = f"and coalesce(musicdb_year, extract(year from first_played_at)::int) <= {int(max_year)}" if max_year else ""
     rows = con.execute(f"""
-        select canonical_album_key, artist_norm, artist, album, total_plays, is_favorite, musicdb_year, genres
+        select canonical_album_key, artist_norm, artist, album, total_plays, is_favorite,
+               musicdb_year, genres, obsession_archetype
         from main_gold.mart_album_engagement
         where (is_favorite or total_plays >= 50) {yr_clause}
         order by is_favorite desc, total_plays desc
@@ -129,18 +141,20 @@ def load_favorite_profiles(con: duckdb.DuckDBPyConnection, towers: dict, max_yea
     seen_art = set()
     tag_counts: Counter[str] = Counter()
 
-    for key, anorm, artist, album, plays, is_fav, mdb_yr, genres in rows:
-        w = (2.5 if is_fav else 1.0) * math.log1p(max(plays, 10))
+    for key, anorm, artist, album, plays, is_fav, mdb_yr, genres, archetype in rows:
+        arch_mult = ARCHETYPE_ANCHOR_MULT.get(archetype or "", 1.0)
+        w = (2.2 if is_fav else 1.0) * math.log1p(max(plays, 10)) * arch_mult
         if key in towers["clap"]:
             fav_clap.append((key, f"{artist} — {album}", towers["clap"][key]["vec"], w))
         if anorm in towers["i2v"] and anorm not in seen_art:
             seen_art.add(anorm)
             fav_i2v.append((artist, towers["i2v"][anorm], w))
         if genres:
+            tag_inc = max(1, round(arch_mult * 2))
             for g in genres.split(","):
                 gt = g.strip().lower()
                 if gt:
-                    tag_counts[gt] += 1
+                    tag_counts[gt] += tag_inc
 
     # Add MusicBrainz artist tags for top artists
     for tag, cnt in con.execute("""
@@ -199,8 +213,9 @@ def mmr_select(
 
 
 def load_dismissed_signals(con: duckdb.DuckDBPyConnection | None, towers: dict) -> tuple[np.ndarray | None, Counter]:
-    """Load dismissed albums from isolated SQLite state store (with legacy DuckDB fallback)."""
+    """Load dismissed albums + soft 'bounced' outcomes from isolated SQLite state store."""
     dismissed_vecs: list[np.ndarray] = []
+    dismissed_weights: list[float] = []
     dismissed_prov: Counter[str] = Counter()
 
     keys = state_store.get_dismissed_keys()
@@ -215,19 +230,133 @@ def load_dismissed_signals(con: duckdb.DuckDBPyConnection | None, towers: dict) 
         except Exception:
             keys = []
 
+    seen_neg: set[str] = set()
     for key in keys:
+        seen_neg.add(key)
         if key in towers["clap"]:
             dismissed_vecs.append(towers["clap"][key]["vec"])
+            dismissed_weights.append(1.0)
         anorm = key.split("::", 1)[0] if "::" in key else ""
         pinfo = towers["ppr"].get(anorm)
         if pinfo and pinfo.get("provenance"):
             dismissed_prov[pinfo["provenance"]] += 1
 
+    # Soft negative Rocchio pull for albums bounced early from Spotify playlists (<25% tracks played)
+    for row in state_store.get_outcome_signals():
+        if float(row.get("weight") or 0.0) >= 0:
+            continue
+        key = row["canonical_album_key"]
+        if key in seen_neg:
+            continue
+        seen_neg.add(key)
+        if key in towers["clap"]:
+            dismissed_vecs.append(towers["clap"][key]["vec"])
+            dismissed_weights.append(abs(float(row["weight"])))
+
     if not dismissed_vecs:
         return None, dismissed_prov
-    neg_centroid = np.mean(np.array(dismissed_vecs, dtype=np.float32), axis=0)
+    w = np.array(dismissed_weights, dtype=np.float32)[:, None]
+    neg_centroid = np.sum(np.array(dismissed_vecs, dtype=np.float32) * w, axis=0) / max(float(w.sum()), 1e-8)
     neg_centroid /= max(float(np.linalg.norm(neg_centroid)), 1e-8)
     return neg_centroid, dismissed_prov
+
+
+def load_positive_signals(con: duckdb.DuckDBPyConnection | None, towers: dict) -> tuple[np.ndarray | None, Counter]:
+    """Load outcome-weighted positive signals (MusicDB > Best Of > Spun 2×+ > Spun 1× > Queued/Saved)
+    from SQLite for post-listen positive Rocchio steering."""
+    pos_vecs: list[np.ndarray] = []
+    pos_weights: list[float] = []
+    pos_prov: Counter[str] = Counter()
+
+    # 1. Verified post-listen outcomes (highest weight — true album enjoyment!)
+    outcome_by_key: dict[str, float] = {}
+    for idx, row in enumerate(state_store.get_outcome_signals()):
+        wt = float(row.get("weight") or 0.0)
+        if wt <= 0:
+            continue
+        key = row["canonical_album_key"]
+        # Gentle recency decay on top of outcome weight
+        outcome_by_key[key] = wt * (0.97 ** idx)
+        if key in towers["clap"]:
+            pos_vecs.append(towers["clap"][key]["vec"])
+            pos_weights.append(outcome_by_key[key])
+        anorm = key.split("::", 1)[0] if "::" in key else ""
+        pinfo = towers["ppr"].get(anorm)
+        if pinfo and pinfo.get("provenance"):
+            pos_prov[pinfo["provenance"]] += 2 if wt >= 1.4 else 1
+
+    # 2. Pre-listen curiosity saves (sent_to_spotify / queued), weighted lighter than proven listens
+    keys = state_store.get_positive_keys(limit=30)
+    if not keys and con is not None:
+        try:
+            keys = [
+                r[0]
+                for r in con.execute(
+                    "select canonical_album_key from app_state.user_triage where status in ('sent_to_spotify', 'queued')"
+                ).fetchall()
+            ]
+        except Exception:
+            keys = []
+
+    for idx, key in enumerate(keys):
+        if key in outcome_by_key:
+            continue
+        if key in towers["clap"]:
+            pos_vecs.append(towers["clap"][key]["vec"])
+            pos_weights.append(0.55 * (0.95 ** idx))
+        anorm = key.split("::", 1)[0] if "::" in key else ""
+        pinfo = towers["ppr"].get(anorm)
+        if pinfo and pinfo.get("provenance"):
+            pos_prov[pinfo["provenance"]] += 1
+
+    if not pos_vecs:
+        return None, pos_prov
+    w = np.array(pos_weights, dtype=np.float32)[:, None]
+    pos_centroid = np.sum(np.array(pos_vecs, dtype=np.float32) * w, axis=0) / max(float(w.sum()), 1e-8)
+    pos_centroid /= max(float(np.linalg.norm(pos_centroid)), 1e-8)
+    return pos_centroid, pos_prov
+
+
+def _humanize_provenance(prov: str) -> str:
+    """Turn internal graph edge provenance strings into plain, readable descriptions."""
+    if not prov:
+        return ""
+    p = prov.strip()
+    low = p.lower()
+    if low == "2-hop scene graph":
+        return ""
+    if "↔" in p:
+        edge, target = [x.strip() for x in p.split("↔", 1)]
+        e_low = edge.lower()
+        if "similar" in e_low:
+            return f"Similar artist to {target}"
+        if "producer" in e_low or "engineer" in e_low:
+            return f"Same studio producer as {target}"
+        if "member" in e_low or "side_project" in e_low:
+            return f"Shared band member w/ {target}"
+        if "label" in e_low:
+            return f"Same label as {target}"
+        return f"Connected to {target}"
+    if low.startswith("label "):
+        # e.g. "label 4AD (w/ Dry Cleaning)" -> "4AD labelmate (w/ Dry Cleaning)"
+        rest = p[6:].strip()
+        if "(w/" in rest:
+            lbl, with_part = rest.split("(w/", 1)
+            return f"{lbl.strip()} labelmate (w/ {with_part.rstrip(')')})"
+        return f"Released on {rest}"
+    if low.startswith("band member:"):
+        return f"Shared member w/ {p.split(':', 1)[1].strip()}"
+    return p
+
+
+def _format_top_genres(genres: str, limit: int = 3) -> str:
+    if not genres:
+        return ""
+    skip = {"rock", "indie", "alternative", "pop", "music", "seen live", "favorites"}
+    raw = [g.strip() for g in genres.split(",") if g.strip()]
+    specific = [g for g in raw if g.lower() not in skip]
+    picked = (specific or raw)[:limit]
+    return ", ".join(picked)
 
 
 def score_candidates(
@@ -236,12 +365,14 @@ def score_candidates(
     favs: dict,
     neg_clap_vec: np.ndarray | None = None,
     dismissed_prov: Counter | None = None,
+    pos_clap_vec: np.ndarray | None = None,
+    positive_prov: Counter | None = None,
     seed_clap_vec: np.ndarray | None = None,
     seed_label: str | None = None,
     tower_weights: list[tuple[str, float]] | None = None,
     rrf_k: float = 30.0,
 ) -> list[dict]:
-    """Score candidate albums across all 4 towers + optional Rocchio feedback + RRF fusion.
+    """Score candidate albums across all 5 towers + Rocchio pos/neg feedback + RRF fusion.
 
     Shared by both production `/api/recommendations` (`recommend_unheard`) and `ml/eval.py`
     so the offline benchmark evaluates the exact shipped scoring function.
@@ -250,11 +381,23 @@ def score_candidates(
         return []
 
     dismissed_prov = dismissed_prov or Counter()
+    positive_prov = positive_prov or Counter()
     tower_specs = tower_weights or DEFAULT_TOWER_WEIGHTS
 
     fav_clap_mat = np.array([x[2] for x in favs["clap"]], dtype=np.float32) if favs.get("clap") else None
     fav_clap_names = [x[1] for x in favs.get("clap", [])]
+    if favs.get("clap"):
+        raw_cw = np.array([float(x[3]) if len(x) > 3 else 1.0 for x in favs["clap"]], dtype=np.float32)
+        fav_clap_boost = np.power(np.maximum(raw_cw, 1e-3) / max(float(raw_cw.mean()), 1e-3), 0.18).astype(np.float32)
+    else:
+        fav_clap_boost = None
+
     fav_i2v_mat = np.array([x[1] for x in favs["i2v"]], dtype=np.float32) if favs.get("i2v") else None
+    if favs.get("i2v"):
+        raw_iw = np.array([float(x[2]) if len(x) > 2 else 1.0 for x in favs["i2v"]], dtype=np.float32)
+        fav_i2v_boost = np.power(np.maximum(raw_iw, 1e-3) / max(float(raw_iw.mean()), 1e-3), 0.18).astype(np.float32)
+    else:
+        fav_i2v_boost = None
     tag_profile = favs.get("tag_profile") or Counter()
 
     items: list[dict] = []
@@ -263,7 +406,7 @@ def score_candidates(
         anorm = c["artist_norm"]
         genres = c.get("genres") or ""
 
-        # Tower A: CLAP 512-D cosine similarity (seed or multimodal top-5 favorites k-NN)
+        # Tower A: CLAP 512-D cosine similarity (seed or durability-weighted top-5 favorites k-NN)
         clap_score = None
         closest_fav = None
         if key in towers["clap"]:
@@ -273,9 +416,13 @@ def score_candidates(
                 closest_fav = seed_label
             elif fav_clap_mat is not None and len(fav_clap_mat) > 0:
                 sims = fav_clap_mat @ cv
-                top_idx = np.argsort(-sims)[:5]
-                clap_score = float(sims[top_idx].mean())
+                eff_sims = np.where(sims > 0, sims * fav_clap_boost, sims)
+                top_idx = np.argsort(-eff_sims)[:5]
+                clap_score = float(eff_sims[top_idx].mean())
                 closest_fav = fav_clap_names[int(top_idx[0])]
+                if pos_clap_vec is not None:
+                    pos_sim = max(0.0, float(np.dot(cv, pos_clap_vec)))
+                    clap_score = clap_score + 0.25 * pos_sim
             if clap_score is not None and neg_clap_vec is not None:
                 neg_sim = max(0.0, float(np.dot(cv, neg_clap_vec)))
                 clap_score = clap_score - 0.35 * neg_sim
@@ -284,14 +431,17 @@ def score_candidates(
         ppr_info = towers["ppr"].get(anorm)
         ppr_score = ppr_info["score"] if ppr_info else 0.0
         ppr_prov = ppr_info["provenance"] if ppr_info else ""
+        if ppr_prov and positive_prov.get(ppr_prov, 0) > 0:
+            ppr_score = ppr_score * (1.0 + 0.35 * min(3, positive_prov[ppr_prov]))
         if ppr_prov and dismissed_prov.get(ppr_prov, 0) > 0:
             ppr_score = ppr_score / (1.0 + 0.85 * dismissed_prov[ppr_prov])
 
-        # Tower C: Session Item2Vec (artist-level if present in listening sessions)
+        # Tower C: Session Item2Vec (durability-weighted artist k-NN)
         i2v_score = None
         if anorm in towers["i2v"] and fav_i2v_mat is not None and len(fav_i2v_mat) > 0:
             sims = fav_i2v_mat @ towers["i2v"][anorm]
-            i2v_score = float(np.sort(sims)[-5:].mean())
+            eff_sims = np.where(sims > 0, sims * fav_i2v_boost, sims)
+            i2v_score = float(np.sort(eff_sims)[-5:].mean())
 
         # Tower D: Tag overlap score
         tag_score = 0.0
@@ -342,11 +492,16 @@ def score_candidates(
         if it["twin_reason"]:
             reasons.append(it["twin_reason"])
         if it["clap_score"] is not None and it["closest_fav"]:
-            reasons.append(f"CLAP {it['clap_score']*100:.0f}% ≈ {it['closest_fav']}")
-        if it["ppr_provenance"]:
-            reasons.append(it["ppr_provenance"])
-        elif it.get("label"):
-            reasons.append(f"label: {it['label']}")
+            reasons.append(f"Sounds like {it['closest_fav']} ({it['clap_score']*100:.0f}%)")
+        human_prov = _humanize_provenance(it["ppr_provenance"])
+        if human_prov:
+            reasons.append(human_prov)
+        else:
+            g_str = _format_top_genres(it.get("genres") or "")
+            if g_str:
+                reasons.append(g_str)
+            elif it.get("label"):
+                reasons.append(f"on {it['label']}")
         it["why"] = " · ".join(reasons[:2])
 
     items.sort(key=lambda x: x["hybrid_score"], reverse=True)
@@ -358,19 +513,33 @@ def recommend_unheard(
     towers: dict,
     era: str | None = None,
     brand_new_artists: bool = False,
+    min_pop: int | None = None,
     max_pop: int | None = None,
     top_k: int = 15,
     max_per_artist: int = 1,
     seed_query: str | None = None,
+    seed_key: str | None = None,
     pool: str = "all",
 ) -> list[dict]:
-    """Run Multi-Tower Reciprocal Rank Fusion + Rocchio Negative Feedback + MMR over unheard albums."""
+    """Run Multi-Tower Reciprocal Rank Fusion + Rocchio Pos/Neg Feedback + MMR over unheard albums."""
     favs = load_favorite_profiles(con, towers)
     neg_clap_vec, dismissed_prov = load_dismissed_signals(con, towers)
+    pos_clap_vec, positive_prov = load_positive_signals(con, towers)
 
     seed_clap_vec = None
     seed_label = None
-    if seed_query:
+    resolved_seed_key = None
+    if seed_key and seed_key in towers["clap"]:
+        resolved_seed_key = seed_key
+        seed_clap_vec = towers["clap"][seed_key]["vec"]
+        row = con.execute("""
+            select artist, album from main_gold.mart_unheard_candidates where canonical_album_key = ?
+            union all
+            select artist, album from main_silver.dim_canonical_albums where canonical_album_key = ?
+            limit 1
+        """, [seed_key, seed_key]).fetchone()
+        seed_label = f"{row[0]} — {row[1]}" if row else seed_key
+    elif seed_query:
         q = norm_text(seed_query)
         match = con.execute("""
             select canonical_album_key, artist, album
@@ -380,6 +549,7 @@ def recommend_unheard(
             limit 1
         """, [q]).fetchone()
         if match and match[0] in towers["clap"]:
+            resolved_seed_key = match[0]
             seed_clap_vec = towers["clap"][match[0]]["vec"]
             seed_label = f"{match[1]} — {match[2]}"
 
@@ -400,6 +570,8 @@ def recommend_unheard(
         elif "-" in era:
             y0, y1 = era.split("-", 1)
             where.append(f"release_year between {int(y0)} and {int(y1)}")
+    if min_pop is not None and int(min_pop) > 0:
+        where.append(f"coalesce(popularity, 0) >= {int(min_pop)}")
     if max_pop is not None:
         where.append(f"coalesce(popularity, 0) <= {int(max_pop)}")
 
@@ -433,9 +605,21 @@ def recommend_unheard(
             "candidate_pool": row[13],
         }
         for row in cands
+        if row[0] != resolved_seed_key
+        and not is_non_studio_album(row[3])
+        and not (is_rerelease_title(row[3]) and (row[4] or 0) >= 2020)
     ]
 
-    if pool == "out_of_bubble":
+    if seed_clap_vec is not None:
+        # When explicitly steering with "More like this", let 512-D CLAP acoustic match lead!
+        weights = [
+            ("clap_score", 3.5),
+            ("ppr_score", 0.6),
+            ("tag_score", 0.6),
+            ("twin_score", 0.5),
+            ("i2v_score", 0.4),
+        ]
+    elif pool == "out_of_bubble":
         weights = OUT_OF_BUBBLE_WEIGHTS
     elif brand_new_artists:
         weights = COLD_START_TOWER_WEIGHTS
@@ -448,6 +632,8 @@ def recommend_unheard(
         favs=favs,
         neg_clap_vec=neg_clap_vec,
         dismissed_prov=dismissed_prov,
+        pos_clap_vec=pos_clap_vec,
+        positive_prov=positive_prov,
         seed_clap_vec=seed_clap_vec,
         seed_label=seed_label,
         tower_weights=weights,

@@ -44,6 +44,7 @@ load_dotenv(ROOT / ".env")
 if str(ROOT / "pipelines") not in sys.path:
     sys.path.insert(0, str(ROOT / "pipelines"))
 
+from album_filters import is_archival_copyright, is_non_studio_album, is_rerelease_title  # noqa: E402
 from crawl_out_of_bubble import NOISE_TITLE_RE, SpotifyPublicClient  # noqa: E402
 from text_norm import core_album_norm, norm_text  # noqa: E402
 
@@ -90,6 +91,118 @@ LABEL_QUERY_OVERRIDES = {
     "sub pop": ("Sub Pop", r"\bsub\s+pop\b"),
     "4ad": ("4AD", r"\b4ad\b"),
 }
+
+# Official Bandcamp subdomains for Finn's watched indie/DIY labels (folded right into New Releases)
+BANDCAMP_INDIE_LABELS: list[tuple[str, str]] = [
+    ("bigscarymonsters", "Big Scary Monsters"),
+    ("topshelfrecords", "Topshelf Records"),
+    ("counterintuitiverecords", "Counter Intuitive Records"),
+    ("runforcoverrecords", "Run For Cover Records"),
+    ("deathwishinc", "Deathwish Inc."),
+    ("escho", "Escho"),
+    ("sacredbones", "Sacred Bones Records"),
+    ("saddlecreek", "Saddle Creek"),
+    ("bellaunion", "Bella Union"),
+    ("cityslang", "City Slang"),
+    ("subpop", "Sub Pop Records"),
+    ("purenoise", "Pure Noise Records"),
+    ("sargenthouse", "Sargent House"),
+    ("iodinerecordings", "Iodine Recordings"),
+    ("partisanrecords", "Partisan Records"),
+    ("4ad", "4AD"),
+]
+
+_BC_ALBUM_HREF_RE = re.compile(r'href="(?:https://[^"]+)?(/album/[^"?#]+)"')
+_BC_LD_JSON_RE = re.compile(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
+
+
+def crawl_bandcamp_labels(
+    cutoff: datetime.date,
+    future_cap: datetime.date,
+    per_label: int = 4,
+) -> list[dict]:
+    """Sweep watched indie label Bandcamp pages for fresh studio releases & Bandcamp-only drops."""
+    console.print(
+        f"[cyan]New Releases Radar (3/3 — Bandcamp Labels):[/cyan] Checking [bold]{len(BANDCAMP_INDIE_LABELS)}[/bold] indie label Bandcamp pages..."
+    )
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    found: list[dict] = []
+    with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
+        for sub, label_name in BANDCAMP_INDIE_LABELS:
+            base = f"https://{sub}.bandcamp.com"
+            try:
+                r = client.get(f"{base}/music")
+                if r.status_code != 200:
+                    continue
+                seen_paths: list[str] = []
+                for m in _BC_ALBUM_HREF_RE.findall(r.text):
+                    if m not in seen_paths:
+                        seen_paths.append(m)
+                    if len(seen_paths) >= per_label:
+                        break
+
+                for path in seen_paths:
+                    url = f"{base}{path}"
+                    try:
+                        ar = client.get(url)
+                        if ar.status_code != 200:
+                            continue
+                        ld_m = _BC_LD_JSON_RE.search(ar.text)
+                        if not ld_m:
+                            continue
+                        ld = json.loads(ld_m.group(1))
+                        if not isinstance(ld, dict) or ld.get("@type") != "MusicAlbum":
+                            continue
+                        title = (ld.get("name") or "").strip()
+                        by_art = ld.get("byArtist") or {}
+                        artist = (by_art.get("name") if isinstance(by_art, dict) else str(by_art)).strip()
+                        if not title or not artist or artist.lower() in ("various artists", "various"):
+                            continue
+                        if (
+                            NOISE_TITLE_RE.search(title)
+                            or EXTRA_NOISE_RE.search(title)
+                            or is_non_studio_album(title)
+                            or is_rerelease_title(title)
+                        ):
+                            continue
+                        ntracks = int(ld.get("numTracks") or 0)
+                        if ntracks < 5:
+                            continue
+                        pub_raw = (ld.get("datePublished") or "").strip()
+                        rdate = None
+                        if pub_raw:
+                            for fmt in ("%d %b %Y %H:%M:%S GMT", "%Y-%m-%d"):
+                                try:
+                                    rdate = datetime.datetime.strptime(pub_raw[:25], fmt).date()
+                                    break
+                                except ValueError:
+                                    continue
+                            if rdate is None:
+                                rdate = parse_release_date(pub_raw[:10])
+                        if not rdate or rdate < cutoff or rdate > future_cap:
+                            continue
+                        cover = (ld.get("image") or "").strip()
+                        found.append({
+                            "artist": artist,
+                            "album": title,
+                            "watched_label": label_name,
+                            "release_date": rdate.isoformat(),
+                            "release_year": rdate.year,
+                            "total_tracks": ntracks,
+                            "cover_url": cover,
+                            "bandcamp_url": (ld.get("@id") or url).strip(),
+                        })
+                    except Exception:
+                        continue
+                    time.sleep(0.12)
+            except Exception:
+                continue
+            time.sleep(0.1)
+    console.print(f"  Found [green]{len(found)}[/green] recent Bandcamp indie label studio releases.")
+    return found
 
 
 def clean_label_query(raw_label: str) -> str:
@@ -341,7 +454,13 @@ def crawl_label_radar(
                 if alb.get("album_type") != "album" or int(alb.get("total_tracks") or 0) < 5:
                     continue
                 title = alb.get("name") or ""
-                if not title or NOISE_TITLE_RE.search(title) or EXTRA_NOISE_RE.search(title):
+                if (
+                    not title
+                    or NOISE_TITLE_RE.search(title)
+                    or EXTRA_NOISE_RE.search(title)
+                    or is_non_studio_album(title)
+                    or is_rerelease_title(title)
+                ):
                     continue
                 arts = alb.get("artists") or []
                 if not arts or (arts[0].get("name") or "").lower() in ("various artists", "various"):
@@ -374,7 +493,13 @@ def crawl_label_radar(
             if alb.get("album_type") != "album" or int(alb.get("total_tracks") or 0) < 5:
                 continue
             title = alb.get("name") or ""
-            if not title or NOISE_TITLE_RE.search(title) or EXTRA_NOISE_RE.search(title):
+            if (
+                not title
+                or NOISE_TITLE_RE.search(title)
+                or EXTRA_NOISE_RE.search(title)
+                or is_non_studio_album(title)
+                or is_rerelease_title(title)
+            ):
                 continue
             rdate = parse_release_date(alb.get("release_date"))
             if not rdate or rdate < cutoff or rdate > future_cap:
@@ -422,7 +547,14 @@ def crawl_label_radar(
 
             title = (alb.get("name") or "").strip()
             arts = alb.get("artists") or []
-            if not title or not arts or NOISE_TITLE_RE.search(title) or EXTRA_NOISE_RE.search(title):
+            if (
+                not title
+                or not arts
+                or NOISE_TITLE_RE.search(title)
+                or EXTRA_NOISE_RE.search(title)
+                or is_non_studio_album(title)
+                or is_rerelease_title(title)
+            ):
                 continue
             artist = (arts[0].get("name") or "").strip()
             if artist.lower() in ("various artists", "various"):
@@ -430,6 +562,8 @@ def crawl_label_radar(
 
             rdate = parse_release_date(alb.get("release_date"))
             if not rdate or rdate < cutoff or rdate > future_cap:
+                continue
+            if is_archival_copyright(rdate.year, alb.get("copyrights")):
                 continue
 
             anorm = norm_text(artist)
@@ -466,6 +600,7 @@ def crawl_label_radar(
                 "popularity": int(alb.get("popularity") or 0),
                 "spotify_album_id": sid,
                 "spotify_url": f"https://open.spotify.com/album/{sid}",
+                "bandcamp_url": "",
                 "cover_url": cover_url or "",
                 "deezer_album_id": preview_cache.get(key),
                 "is_unheard": is_unheard,
@@ -475,6 +610,52 @@ def crawl_label_radar(
                 "crawled_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
         time.sleep(0.06)
+
+    # 3b. Merge Bandcamp Indie Label drops (enrich Spotify hits with bandcamp_url, add Bandcamp-only drops!)
+    bc_drops = crawl_bandcamp_labels(cutoff=cutoff, future_cap=future_cap, per_label=4)
+    bc_only_added = 0
+    bc_enriched = 0
+    for b in bc_drops:
+        anorm = norm_text(b["artist"])
+        alnorm = core_album_norm(b["album"])
+        if not anorm or not alnorm:
+            continue
+        key = f"{anorm}::{alnorm}"
+        if key in verified:
+            if not verified[key].get("bandcamp_url"):
+                verified[key]["bandcamp_url"] = b["bandcamp_url"]
+                bc_enriched += 1
+            continue
+        alb_plays, in_mdb = alb_history.get(key, (0, False))
+        art_plays = art_history.get(anorm, 0)
+        is_unheard = (not in_mdb) and (alb_plays < 2)
+        verified[key] = {
+            "canonical_album_key": key,
+            "artist": b["artist"],
+            "album": b["album"],
+            "artist_norm": anorm,
+            "album_norm": alnorm,
+            "source_kind": "label",
+            "watched_label": b["watched_label"],
+            "spotify_label": b["watched_label"],
+            "label_musicdb_count": 0,
+            "release_date": b["release_date"],
+            "release_year": b["release_year"],
+            "total_tracks": b["total_tracks"],
+            "popularity": 0,
+            "spotify_album_id": "",
+            "spotify_url": "",
+            "bandcamp_url": b["bandcamp_url"],
+            "cover_url": b["cover_url"],
+            "deezer_album_id": preview_cache.get(key),
+            "is_unheard": is_unheard,
+            "in_musicdb": in_mdb,
+            "album_plays": alb_plays,
+            "artist_plays": art_plays,
+            "crawled_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        bc_only_added += 1
+    console.print(f"  Bandcamp merge: [green]+{bc_only_added}[/green] Bandcamp-only drops, [cyan]{bc_enriched}[/cyan] Spotify drops enriched with BC URL.")
 
     rows = sorted(
         verified.values(),
@@ -516,6 +697,7 @@ def crawl_label_radar(
             ("popularity", pa.int64()),
             ("spotify_album_id", pa.string()),
             ("spotify_url", pa.string()),
+            ("bandcamp_url", pa.string()),
             ("cover_url", pa.string()),
             ("deezer_album_id", pa.int64()),
             ("is_unheard", pa.bool_()),

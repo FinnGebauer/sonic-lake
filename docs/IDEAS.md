@@ -43,32 +43,28 @@ Tracked ideas, architectural hardening items (including Issue #1 review), and UX
   - Upgraded **New Releases Radar** (`crawl_label_radar.py`) to sweep both your **top 160 active favorite artists** (with local `artist_spotify_ids.json` cache) AND **top 28 indie labels** (`145` verified studio drops, `106` unheard) with a 1-click **`+ Month`** button right on every drop card.
   - Replaced Scenealogy with **Smart Rediscovery** (`GET /api/rediscovery`) inside **Lab**: **Current Mood Revisits** (512-D CLAP nearest dormant favorites to your last-90d spins) + **Missed by Favorite Artists** (strictly unheard LPs by 40+ play artists).
 
+- [x] **Hi-Fi Analog Vinyl UI Overhaul + Sidebar Spotify Rail + Compact Listening Desk + Mon–Sun Concert Calendar** *(v2.1 — GitHub Issue #2)*
+  - Replaced default dark Tailwind slate/indigo with tokenized **Hi-Fi Listening Bar (Warm Analog Vinyl)** design system, promoted live Spotify playlists into a persistent left sidebar rail with a full-workspace Album-Grouped `PlaylistView`, rebuilt **Discover** into a clean sleeve **Record Bin** + zero-scroll **Listening Desk**, added a true **Mon–Sun visual Concert Calendar** + Day Broadsheet, upgraded album covers to full `640×640` / `1000×1000` HD, fixed Galaxy off-map neighbor warps, and defaulted Galaxy `Session` rays to OFF.
+- [x] **Positive Rocchio Pull + `More Like This` + Min Pop Floor + Live/Re-Release Scrub** *(v2.1.5)*
+  - Wired `sent_to_spotify` / `queued` saves into a recency-weighted 512-D CLAP positive Rocchio pull, added 1-click **`✦ More like this`** seed steering on the Listening Desk, added a **Min Pop** floor slider, rewrote recommendation explanations in plain English, and added shared non-studio/re-release/archival-copyright filtering across Crate, New Releases, and Missed by Favs (`pipelines/album_filters.py`).
+- [x] **Live ListenBrainz Graduation on Spotify Playlists** *(v2.2)*
+  - Cross-checks every album in `PlaylistView` against DuckDB history + live last-500 ListenBrainz scrobbles (`Spun 1×`, `Spun 3×`, `All / Unspun / Spun` filter, optional sweep when reviewing `Spun`).
+- [x] **Bandcamp Integration (`bandcamp.com/kolden` + Indie Label Drops + Curated Tag Wildcards + `BC` Links)** *(v2.2)*
+  - Syncs Finn's public Bandcamp collection (auto-marked `heard`) and wishlist (`On Bandcamp Wishlist` badge) via `pipelines/sync_bandcamp.py`, folds 16 watched indie label Bandcamp pages into **New Releases**, feeds curated Bandcamp underground tags (`screamo`, `math-rock`, `shoegaze`, `post-punk`, `slowcore`, `copenhagen`, etc.) into the **Wildcards** pool, and adds compact `BC` links alongside `RYM`.
+- [x] **Speed + Closed-Loop Intelligence + UI Polish Pass** *(v2.3)*
+  - Added Spotify `snapshot_id`-keyed SQLite playlist caching (`spotify_playlist_cache`) for `<15ms` playlist loads and album-first counts (`56 alb`) in the Sidebar Rail & Cockpit Drawer, plus `mtime`-aware hot-reload for `get_towers()`.
+  - Added on-demand live Deezer album preview & cover backfill (`deezer_preview_cache`) unlocking 30-second auditioning inside `PlaylistView` (Grid, 3D Cover Flow, List), `Lab` (*Missed by Favs* & *Forgotten Obsessions*), and uncached *New Releases*.
+  - Upgraded 512-D CLAP Rocchio feedback (`ml/ranker.py` + `album_outcomes`) from pre-listen curiosity saves to **outcome-weighted post-listen steering** (`MusicDB` 1.8× > `Best Of` 1.6× > `Spun 2×+` 1.4× > `Spun 1×` 1.0× > `Saved/Queued` 0.55×, plus `-0.45×` soft negative for early `<25%` playlist bounces).
+  - Built 1-click **`+ MusicDB`** staging bridge (`POST /api/musicdb/stage` + clipboard TSV + `data/musicdb_pending.json` + `pipelines/push_musicdb_staged.py` + `MDB✓` badges), 1-click **`+ Google Cal` / `.ics`** export on ticketed shows, and a **Post-Gig `Seen Live ✓` Check-In** (`POST /api/concerts/log-attended`) that immediately updates Live Wishlist.
+  - Polished UI across all views: Concerts desktop split-pane Mon–Sun Calendar + sticky Day Broadsheet + mode-switch date snapping + clickable Live Wishlist rows; unified `Space`/`P` auditioning & context-aware audio footer; release-month archive routing in New Releases; clean unobstructed album sleeves + List badge parity; Lab Top-10 Forgotten Obsessions divider + honest 2014–2026 timeline gap years + tightened live/concert/b-side studio filters; and Galaxy Thayer HUD clearance + Nebulae top-layer rendering.
+
 ---
 
 ## High-Priority Next Picks
 
-- [ ] **Visual Theme & Identity Exploration** *(tracked in GitHub Issue #2)*
-  - 4 distinct visual directions beyond standard dark Tailwind: **Hi-Fi Listening Bar (Warm Analog Vinyl)**, **Indie Record Store Zine (Swiss Editorial / Paper)**, **Nocturnal Observatory (Deep Space Cartography)**, and **Nordic Audio Hardware (Studio Console)** — powered by CSS custom properties for an optional live theme switcher.
 - [ ] **Optional Full-30s Multi-Window CLAP Re-Pass (`--full-30s --reset`)**
-  - Overnight M1 MPS pass encoding all three 10-second windows per 30-second preview (3× acoustic context per track).
-- [ ] **Bandcamp Direct Label RSS Feed Extension**
-  - Supplement Spotify Label Radar with Bandcamp-exclusive underground drops (splits, tapes, small-run indie releases not on Spotify).
-- [ ] **One-Click "Add Concert to Google Calendar"**
-  - Optional button when marking a show `🎟️ Ticket` to create the calendar hold directly on `Finn's calendar`.
+  - Overnight M1 MPS pass encoding all three 10-second windows per 30-second preview (3× acoustic context per track + opening/closing track arc vectors for `Forgotten Obsessions` sequencing).
 - [ ] **Expand Live Tour Alerting to Additional Cities (e.g. Berlin / Aarhus / Malmö)**
   - Add optional city tabs alongside Copenhagen when traveling.
-
----
-
-## Personalized Cockpit & Discovery Tuning Ideas
-
-- [ ] **Auto-Clean `Need to listen` via ListenBrainz Graduation**
-  - Flag (or 1-click remove) any album sitting in `Need to listen` once you've played `>= 60%` of its tracks on ListenBrainz, keeping your backlog playlist lean automatically.
-- [ ] **Steering & Fine-Tuning Discovery (`More Like This` + Positive Rocchio + Pop Floor)**
-  - Feed `sent_to_spotify` / high-play kept albums as a positive Rocchio pull, add a 1-click **`More like this`** seed action on Discover cards, and add an optional **Min Popularity / Language** control to dial deep-cut weirdness up or down.
-- [ ] **`Best of 2027` → MusicDB Google Sheet Bridge**
-  - 1-click **"Send to MusicDB"** button in the Spotify Cockpit to push full-album favorites straight into your MusicDB Google Sheet with year, label, tracks, country, and Spotify popularity pre-filled.
-- [ ] **Post-Gig Rating → Auto-Update Live Wishlist**
-  - After a booked show in **My Concert Calendar** passes, prompt a quick `1–10` concert rating and automatically mark the artist **Seen Live ✓** in your Live Wishlist.
-- [ ] **Smart Release-Month vs. Current-Month Routing on New Releases**
-  - Clarify/customize the quick-add button in **New Releases** (currently always appends to today's active monthly playlist, e.g. `November & Rest 2026`): show the exact playlist name on the button (`+ Jan 27`) and optionally let older-month drops route to **Current Month** (more likely to spin), **Release Month** (strict chronological archive), or **`Need to listen`**.
+- [ ] **Split `backend/app/main.py` into Modular FastAPI Routers**
+  - Decompose `main.py` into `routers/{discover,galaxy,concerts,spotify,lab}.py` for faster iteration and cleaner testability.

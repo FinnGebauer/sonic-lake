@@ -20,6 +20,9 @@ DATA_DIR = ROOT / "data"
 STATE_DB_PATH = DATA_DIR / "user_state.sqlite"
 BACKUP_JSON_PATH = DATA_DIR / "user_triage_backup.json"
 CONCERT_RSVP_BACKUP_PATH = DATA_DIR / "user_concert_rsvp_backup.json"
+OUTCOMES_BACKUP_PATH = DATA_DIR / "user_outcomes_backup.json"
+SEEN_LIVE_BACKUP_PATH = DATA_DIR / "user_seen_live_backup.json"
+MUSICDB_PENDING_PATH = DATA_DIR / "musicdb_pending.json"
 
 
 def _connect(db_path: Path = STATE_DB_PATH) -> sqlite3.Connection:
@@ -80,6 +83,7 @@ def init_state_store(
                 updated_at TEXT NOT NULL
             )
         """)
+        _ensure_v23_tables(con)
 
         existing = con.execute("SELECT COUNT(*) FROM user_triage").fetchone()[0]
         if existing == 0 and duckdb_path and duckdb_path.exists():
@@ -153,6 +157,24 @@ def get_dismissed_keys(db_path: Path = STATE_DB_PATH) -> list[str]:
         return []
     with _connect(db_path) as con:
         rows = con.execute("SELECT canonical_album_key FROM user_triage WHERE status = 'dismissed'").fetchall()
+        return [r["canonical_album_key"] for r in rows]
+
+
+def get_positive_keys(limit: int = 30, db_path: Path = STATE_DB_PATH) -> list[str]:
+    """Return recently saved/queued album keys (most recent first) for positive Rocchio steering."""
+    if not db_path.exists():
+        return []
+    with _connect(db_path) as con:
+        rows = con.execute(
+            """
+            SELECT canonical_album_key
+            FROM user_triage
+            WHERE status IN ('sent_to_spotify', 'queued')
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
         return [r["canonical_album_key"] for r in rows]
 
 
@@ -274,6 +296,7 @@ def get_recent_forgotten_keys(last_n_batches: int = 2, db_path: Path = STATE_DB_
                 updated_at TEXT NOT NULL
             )
         """)
+        _ensure_v23_tables(con)
         batches = [
             r["batch_id"]
             for r in con.execute(
@@ -312,6 +335,7 @@ def record_forgotten_batch(batch_id: str, album_keys: Iterable[str], db_path: Pa
                 updated_at TEXT NOT NULL
             )
         """)
+        _ensure_v23_tables(con)
         for k in album_keys:
             con.execute(
                 "INSERT OR IGNORE INTO forgotten_playlist_history (batch_id, canonical_album_key, created_at) VALUES (?, ?, ?)",
@@ -373,3 +397,403 @@ def set_concert_rsvp(
         ).fetchall()
         backup_path.parent.mkdir(parents=True, exist_ok=True)
         backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
+
+
+# -------------------- v2.3 Tables: Snapshot Cache, Deezer Cache, Outcomes, MusicDB Staging, Seen Live --------------------
+
+
+def _ensure_v23_tables(con: sqlite3.Connection) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS spotify_playlist_cache (
+            playlist_id TEXT PRIMARY KEY,
+            snapshot_id TEXT NOT NULL,
+            album_count INTEGER NOT NULL,
+            total_tracks INTEGER NOT NULL,
+            albums_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS deezer_preview_cache (
+            canonical_album_key TEXT PRIMARY KEY,
+            deezer_album_id INTEGER,
+            cover_url TEXT,
+            status TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS album_outcomes (
+            canonical_album_key TEXT PRIMARY KEY,
+            outcome TEXT NOT NULL,
+            weight REAL NOT NULL,
+            artist TEXT,
+            album TEXT,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS musicdb_staging (
+            canonical_album_key TEXT PRIMARY KEY,
+            target_tab TEXT NOT NULL,
+            spotify_album_id TEXT,
+            artist TEXT NOT NULL,
+            album TEXT NOT NULL,
+            row_json TEXT NOT NULL,
+            tsv_row TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS seen_live_log (
+            show_id TEXT PRIMARY KEY,
+            artist TEXT NOT NULL,
+            artist_norm TEXT NOT NULL,
+            venue TEXT,
+            event_date TEXT,
+            rating REAL,
+            notes TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+
+# --- Spotify Playlist Snapshot Cache ---
+
+
+def get_playlist_cache(playlist_id: str, db_path: Path = STATE_DB_PATH) -> dict | None:
+    if not db_path.exists():
+        return None
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        row = con.execute(
+            "SELECT playlist_id, snapshot_id, album_count, total_tracks, albums_json, updated_at FROM spotify_playlist_cache WHERE playlist_id = ?",
+            (playlist_id,),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            albums = json.loads(row["albums_json"])
+        except Exception:
+            return None
+        return {
+            "playlist_id": row["playlist_id"],
+            "snapshot_id": row["snapshot_id"],
+            "album_count": int(row["album_count"]),
+            "total_tracks": int(row["total_tracks"]),
+            "albums": albums,
+            "updated_at": row["updated_at"],
+        }
+
+
+def set_playlist_cache(
+    playlist_id: str,
+    snapshot_id: str,
+    album_count: int,
+    total_tracks: int,
+    albums: list[dict],
+    db_path: Path = STATE_DB_PATH,
+) -> None:
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO spotify_playlist_cache
+                (playlist_id, snapshot_id, album_count, total_tracks, albums_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                playlist_id,
+                snapshot_id,
+                int(album_count),
+                int(total_tracks),
+                json.dumps(albums, ensure_ascii=False),
+                _now_iso(),
+            ),
+        )
+
+
+def invalidate_playlist_cache(playlist_id: str, db_path: Path = STATE_DB_PATH) -> None:
+    if not db_path.exists():
+        return
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        con.execute("DELETE FROM spotify_playlist_cache WHERE playlist_id = ?", (playlist_id,))
+
+
+def get_all_playlist_album_counts(db_path: Path = STATE_DB_PATH) -> dict[str, dict]:
+    """Return {playlist_id: {snapshot_id, album_count, total_tracks}} for instant Sidebar album counts."""
+    if not db_path.exists():
+        return {}
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        rows = con.execute(
+            "SELECT playlist_id, snapshot_id, album_count, total_tracks FROM spotify_playlist_cache"
+        ).fetchall()
+        return {
+            r["playlist_id"]: {
+                "snapshot_id": r["snapshot_id"],
+                "album_count": int(r["album_count"]),
+                "total_tracks": int(r["total_tracks"]),
+            }
+            for r in rows
+        }
+
+
+# --- On-Demand Deezer Preview Cache ---
+
+
+def get_deezer_cache(canonical_album_key: str, db_path: Path = STATE_DB_PATH) -> dict | None:
+    if not db_path.exists():
+        return None
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        row = con.execute(
+            "SELECT canonical_album_key, deezer_album_id, cover_url, status, updated_at FROM deezer_preview_cache WHERE canonical_album_key = ?",
+            (canonical_album_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def set_deezer_cache(
+    canonical_album_key: str,
+    deezer_album_id: int | None,
+    cover_url: str | None = None,
+    status: str = "hit",
+    db_path: Path = STATE_DB_PATH,
+) -> None:
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO deezer_preview_cache
+                (canonical_album_key, deezer_album_id, cover_url, status, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (canonical_album_key, deezer_album_id, cover_url or "", status, _now_iso()),
+        )
+
+
+def get_deezer_cache_map(db_path: Path = STATE_DB_PATH) -> dict[str, tuple[int, str]]:
+    """Return {canonical_album_key: (deezer_album_id, cover_url)} for all cached hits."""
+    if not db_path.exists():
+        return {}
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        rows = con.execute(
+            "SELECT canonical_album_key, deezer_album_id, cover_url FROM deezer_preview_cache WHERE status = 'hit' AND deezer_album_id IS NOT NULL"
+        ).fetchall()
+        return {r["canonical_album_key"]: (int(r["deezer_album_id"]), r["cover_url"] or "") for r in rows}
+
+
+# --- Outcome-Weighted Rocchio Signals ---
+
+OUTCOME_WEIGHTS: dict[str, float] = {
+    "musicdb": 1.8,
+    "best_of": 1.6,
+    "spun_multi": 1.4,
+    "spun_once": 1.0,
+    "bounced": -0.45,
+}
+
+# Higher-confidence positive outcomes shouldn't be downgraded by weaker automated detections
+_OUTCOME_RANK: dict[str, int] = {
+    "bounced": 1,
+    "spun_once": 2,
+    "spun_multi": 3,
+    "best_of": 4,
+    "musicdb": 5,
+}
+
+
+def record_album_outcome(
+    canonical_album_key: str,
+    outcome: str,
+    artist: str | None = None,
+    album: str | None = None,
+    allow_downgrade: bool = False,
+    db_path: Path = STATE_DB_PATH,
+    backup_path: Path = OUTCOMES_BACKUP_PATH,
+) -> None:
+    if not canonical_album_key or outcome not in OUTCOME_WEIGHTS:
+        return
+    weight = OUTCOME_WEIGHTS[outcome]
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        if not allow_downgrade:
+            cur = con.execute(
+                "SELECT outcome FROM album_outcomes WHERE canonical_album_key = ?",
+                (canonical_album_key,),
+            ).fetchone()
+            if cur and _OUTCOME_RANK.get(cur["outcome"], 0) > _OUTCOME_RANK.get(outcome, 0):
+                return
+        con.execute(
+            """
+            INSERT INTO album_outcomes (canonical_album_key, outcome, weight, artist, album, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(canonical_album_key) DO UPDATE SET
+                outcome = excluded.outcome,
+                weight = excluded.weight,
+                artist = COALESCE(excluded.artist, album_outcomes.artist),
+                album = COALESCE(excluded.album, album_outcomes.album),
+                updated_at = excluded.updated_at
+            """,
+            (canonical_album_key, outcome, weight, artist, album, _now_iso()),
+        )
+        rows = con.execute(
+            "SELECT canonical_album_key, outcome, weight, artist, album, updated_at FROM album_outcomes ORDER BY updated_at DESC"
+        ).fetchall()
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
+
+
+def get_outcome_signals(db_path: Path = STATE_DB_PATH) -> list[dict]:
+    if not db_path.exists():
+        return []
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        rows = con.execute(
+            "SELECT canonical_album_key, outcome, weight, artist, album, updated_at FROM album_outcomes ORDER BY updated_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# --- MusicDB Google Sheet Staging Bridge ---
+
+
+def stage_musicdb_album(
+    canonical_album_key: str,
+    target_tab: str,
+    spotify_album_id: str | None,
+    artist: str,
+    album: str,
+    row_dict: dict,
+    tsv_row: str,
+    db_path: Path = STATE_DB_PATH,
+    pending_path: Path = MUSICDB_PENDING_PATH,
+) -> None:
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO musicdb_staging
+                (canonical_album_key, target_tab, spotify_album_id, artist, album, row_json, tsv_row, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                canonical_album_key,
+                target_tab,
+                spotify_album_id or "",
+                artist,
+                album,
+                json.dumps(row_dict, ensure_ascii=False),
+                tsv_row,
+                _now_iso(),
+            ),
+        )
+        _write_musicdb_pending(con, pending_path)
+
+
+def remove_musicdb_staged(
+    canonical_album_key: str,
+    db_path: Path = STATE_DB_PATH,
+    pending_path: Path = MUSICDB_PENDING_PATH,
+) -> None:
+    if not db_path.exists():
+        return
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        con.execute("DELETE FROM musicdb_staging WHERE canonical_album_key = ?", (canonical_album_key,))
+        _write_musicdb_pending(con, pending_path)
+
+
+def get_musicdb_staged(db_path: Path = STATE_DB_PATH) -> list[dict]:
+    if not db_path.exists():
+        return []
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        rows = con.execute(
+            "SELECT canonical_album_key, target_tab, spotify_album_id, artist, album, row_json, tsv_row, created_at FROM musicdb_staging ORDER BY created_at DESC"
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["row"] = json.loads(d.pop("row_json"))
+            except Exception:
+                d["row"] = {}
+            out.append(d)
+        return out
+
+
+def _write_musicdb_pending(con: sqlite3.Connection, pending_path: Path) -> None:
+    rows = con.execute(
+        "SELECT canonical_album_key, target_tab, spotify_album_id, artist, album, row_json, tsv_row, created_at FROM musicdb_staging ORDER BY created_at DESC"
+    ).fetchall()
+    payload = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["row"] = json.loads(d.pop("row_json"))
+        except Exception:
+            d["row"] = {}
+        payload.append(d)
+    pending_path.parent.mkdir(parents=True, exist_ok=True)
+    pending_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+# --- Post-Gig Seen Live Log ---
+
+
+def log_seen_live(
+    show_id: str,
+    artist: str,
+    artist_norm: str,
+    venue: str = "",
+    event_date: str = "",
+    rating: float | None = None,
+    notes: str = "",
+    db_path: Path = STATE_DB_PATH,
+    backup_path: Path = SEEN_LIVE_BACKUP_PATH,
+) -> None:
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO seen_live_log
+                (show_id, artist, artist_norm, venue, event_date, rating, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (show_id, artist, artist_norm, venue, event_date, rating, notes, _now_iso()),
+        )
+        rows = con.execute(
+            "SELECT show_id, artist, artist_norm, venue, event_date, rating, notes, created_at FROM seen_live_log ORDER BY event_date DESC"
+        ).fetchall()
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
+
+
+def get_seen_live_rows(db_path: Path = STATE_DB_PATH) -> list[dict]:
+    if not db_path.exists():
+        return []
+    with _connect(db_path) as con:
+        _ensure_v23_tables(con)
+        rows = con.execute(
+            "SELECT show_id, artist, artist_norm, venue, event_date, rating, notes, created_at FROM seen_live_log ORDER BY event_date DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_seen_live_artist_norms(db_path: Path = STATE_DB_PATH) -> set[str]:
+    return {r["artist_norm"] for r in get_seen_live_rows(db_path=db_path) if r.get("artist_norm")}
+
+
+def get_concert_rsvp_rows(db_path: Path = STATE_DB_PATH) -> list[dict]:
+    if not db_path.exists():
+        return []
+    with _connect(db_path) as con:
+        _ensure_concert_rsvp_table(con)
+        rows = con.execute(
+            "SELECT show_id, status, artist, venue, event_date, updated_at FROM concert_rsvp ORDER BY event_date DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]

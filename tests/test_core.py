@@ -77,15 +77,18 @@ def test_sqlite_state_store_roundtrip_and_backup(tmp_path: Path) -> None:
     state_store.init_state_store(duckdb_path=None, db_path=db, backup_path=bak)
 
     state_store.set_triage("orchid::chaos is me", "queued", "Orchid", "Chaos Is Me", db_path=db, backup_path=bak)
+    state_store.set_triage("saetia::a retrospective", "sent_to_spotify", "Saetia", "A Retrospective", db_path=db, backup_path=bak)
     state_store.set_triage("paramore::riot", "dismissed", "Paramore", "Riot!", db_path=db, backup_path=bak)
 
     tmap = state_store.get_triage_map(db_path=db)
     assert tmap["orchid::chaos is me"] == "queued"
+    assert tmap["saetia::a retrospective"] == "sent_to_spotify"
     assert tmap["paramore::riot"] == "dismissed"
     assert state_store.get_dismissed_keys(db_path=db) == ["paramore::riot"]
+    assert set(state_store.get_positive_keys(db_path=db)) == {"orchid::chaos is me", "saetia::a retrospective"}
 
     backup_data = json.loads(bak.read_text())
-    assert len(backup_data) == 2
+    assert len(backup_data) == 3
 
     state_store.set_triage("paramore::riot", "clear", db_path=db, backup_path=bak)
     assert "paramore::riot" not in state_store.get_triage_map(db_path=db)
@@ -125,10 +128,13 @@ def test_ranker_rocchio_negative_feedback_and_mmr() -> None:
 
     base = ranker.score_candidates(cands, towers=towers, favs=favs)
     penalized = ranker.score_candidates(cands, towers=towers, favs=favs, neg_clap_vec=v_poprock)
+    boosted = ranker.score_candidates(cands, towers=towers, favs=favs, pos_clap_vec=v_poprock)
 
     base_pop = next(x for x in base if x["canonical_album_key"] == "cand::mix")["clap_score"]
     pen_pop = next(x for x in penalized if x["canonical_album_key"] == "cand::mix")["clap_score"]
+    boost_pop = next(x for x in boosted if x["canonical_album_key"] == "cand::mix")["clap_score"]
     assert pen_pop < base_pop
+    assert boost_pop > base_pop
 
     mmr = ranker.mmr_select(penalized, towers["clap"], top_k=3, max_per_artist=1)
     assert len({x["artist_norm"] for x in mmr}) == len(mmr)
@@ -183,3 +189,99 @@ def test_label_radar_query_cleaning() -> None:
     assert lr.clean_label_query("Sub Pop Records") == "Sub Pop"
     assert lr.clean_label_query("Big Scary Monsters") == "Big Scary Monsters"
     assert lr.clean_label_query("Anti/Epitaph") == "Anti"
+
+
+def test_non_studio_and_rerelease_filters() -> None:
+    from album_filters import is_archival_copyright, is_non_studio_album, is_rerelease_title
+
+    # Live albums, concert selections, compilations -> filtered
+    for bad in [
+        "MTV Hard Rock Live",
+        "Delicate Sound of Thunder (Live)",
+        "spielerisches später – BÉ FJØRT LIVE",
+        "the eternal sunshine tour live",
+        "VOLUMES: ONE (SELECTIONS FROM MUSIC CONCERTS 2019-2023)",
+        "The Complete Sessions",
+        "LIVE DRUGS",
+        "Live Versions",
+        "Hidden in Pieces: Live",
+        "Fatal Optimist (UN-unplugged)",
+        "Greatest Hits",
+        "Rome (Full Concert)",
+        "Auckland, New Zealand, 2020",
+        "My Love Is Cool (B-Sides)",
+    ]:
+        assert is_non_studio_album(bad), f"Expected non-studio: {bad}"
+
+    # Real studio albums with the verb 'live' or normal titles -> kept
+    for good in [
+        "How Will I Live Without a Body?",
+        "Live Through This",
+        "No Love Deep Web",
+        "They Mean Us",
+        "The Gray In Between",
+    ]:
+        assert not is_non_studio_album(good), f"False positive on studio album: {good}"
+
+    # Re-releases & archival copyrights
+    assert is_rerelease_title("Four-Calendar Café (Remastered 2024)")
+    assert is_rerelease_title("In Rainbows (20th Anniversary Edition)")
+    assert not is_rerelease_title("In Rainbows")
+    assert is_archival_copyright(2026, [{"text": "℗ 2006 Anti, Inc.", "type": "P"}])
+    assert not is_archival_copyright(2026, [{"text": "℗ 2026 4AD Ltd", "type": "P"}])
+
+
+def test_v23_caches_outcomes_musicdb_and_seen_live(tmp_path: Path) -> None:
+    db = tmp_path / "user_state.sqlite"
+    out_bak = tmp_path / "outcomes.json"
+    mdb_bak = tmp_path / "musicdb_pending.json"
+    live_bak = tmp_path / "seen_live.json"
+    state_store.init_state_store(duckdb_path=None, db_path=db)
+
+    # 1. Spotify playlist snapshot cache
+    state_store.set_playlist_cache(
+        "pl_1",
+        "snap_abc",
+        album_count=2,
+        total_tracks=21,
+        albums=[{"spotify_album_id": "a1"}, {"spotify_album_id": "a2"}],
+        db_path=db,
+    )
+    cached = state_store.get_playlist_cache("pl_1", db_path=db)
+    assert cached is not None and cached["snapshot_id"] == "snap_abc" and cached["album_count"] == 2
+    assert state_store.get_all_playlist_album_counts(db_path=db)["pl_1"]["album_count"] == 2
+    state_store.invalidate_playlist_cache("pl_1", db_path=db)
+    assert state_store.get_playlist_cache("pl_1", db_path=db) is None
+
+    # 2. On-demand Deezer preview cache
+    state_store.set_deezer_cache("bon iver::i i", 999123, "https://img/ii.jpg", status="hit", db_path=db)
+    assert state_store.get_deezer_cache("bon iver::i i", db_path=db)["deezer_album_id"] == 999123
+    assert state_store.get_deezer_cache_map(db_path=db)["bon iver::i i"] == (999123, "https://img/ii.jpg")
+
+    # 3. Outcome-weighted Rocchio signals (no automatic downgrade of higher-tier outcomes)
+    state_store.record_album_outcome("orchid::chaos is me", "best_of", "Orchid", "Chaos Is Me", db_path=db, backup_path=out_bak)
+    state_store.record_album_outcome("orchid::chaos is me", "spun_once", "Orchid", "Chaos Is Me", db_path=db, backup_path=out_bak)
+    state_store.record_album_outcome("meh::skip", "bounced", "Meh", "Skip", db_path=db, backup_path=out_bak)
+    sigs = {r["canonical_album_key"]: r for r in state_store.get_outcome_signals(db_path=db)}
+    assert sigs["orchid::chaos is me"]["outcome"] == "best_of"
+    assert sigs["orchid::chaos is me"]["weight"] == 1.6
+    assert sigs["meh::skip"]["weight"] < 0
+
+    # 4. MusicDB staging bridge
+    state_store.stage_musicdb_album(
+        "wishy::triple seven", "2026", "sp123", "Wishy", "Triple Seven",
+        {"Artist": "Wishy", "Album": "Triple Seven"}, "\tWishy\tTriple Seven",
+        db_path=db, pending_path=mdb_bak,
+    )
+    assert len(state_store.get_musicdb_staged(db_path=db)) == 1
+    assert len(json.loads(mdb_bak.read_text())) == 1
+    state_store.remove_musicdb_staged("wishy::triple seven", db_path=db, pending_path=mdb_bak)
+    assert state_store.get_musicdb_staged(db_path=db) == []
+
+    # 5. Post-gig Seen Live log
+    state_store.log_seen_live(
+        "loppen::2026-11-10::wishy", "Wishy", "wishy", "Loppen", "2026-11-10", 9.0,
+        db_path=db, backup_path=live_bak,
+    )
+    assert "wishy" in state_store.get_seen_live_artist_norms(db_path=db)
+    assert len(json.loads(live_bak.read_text())) == 1

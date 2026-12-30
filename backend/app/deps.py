@@ -16,6 +16,9 @@ for _p in (ROOT / "ml", ROOT / "pipelines", Path(__file__).resolve().parent):
 import ranker  # noqa: E402
 import state_store  # noqa: E402
 from config import Settings, get_settings  # noqa: E402
+from logging_config import get_logger  # noqa: E402
+
+logger = get_logger("deps")
 
 DB_PATH = get_settings().duckdb_path
 USER_AGENT = "SonicLake/3.0 (https://github.com/FinnGebauer/sonic-lake)"
@@ -96,8 +99,8 @@ def get_bandcamp_meta() -> dict:
             ).fetchall():
                 if ck and url and ck not in url_map:
                     url_map[ck] = url
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed reading Bandcamp parquet cache (%s, %s): %s", fan_pq.name, wc_pq.name, exc)
     finally:
         con.close()
 
@@ -149,8 +152,8 @@ def get_vault_meta() -> dict:
                     tr = dict(zip(tcols, row))
                     tracks_by_id[tr["track_id"]] = tr
                     tracks_by_album.setdefault(tr["vault_album_id"], []).append(tr)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed reading Vault parquet cache (%s, %s): %s", alb_pq.name, trk_pq.name, exc)
         finally:
             con.close()
 

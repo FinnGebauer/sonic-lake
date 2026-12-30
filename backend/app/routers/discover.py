@@ -18,9 +18,11 @@ import state_store
 from album_filters import is_non_studio_album, is_rerelease_title
 from config import get_settings
 from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_triage_map
+from logging_config import get_logger
 from text_norm import norm_text
 
 router = APIRouter()
+logger = get_logger("discover")
 
 _CLAP_MODEL = None
 _CLAP_PROC = None
@@ -148,8 +150,8 @@ def _resolve_deezer_album_live(artist: str, album: str) -> tuple[int | None, str
                     if art_ok and alb_ok and cand.get("id"):
                         cover = cand.get("cover_xl") or cand.get("cover_big") or cand.get("cover_medium") or ""
                         return int(cand["id"]), cover
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Deezer live album lookup failed for %s — %s: %s", artist, album, exc)
     return None, ""
 
 
@@ -206,8 +208,8 @@ def api_preview(
                         raise HTTPException(status_code=404, detail="No Deezer preview available for this album")
                 except HTTPException:
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Invalid Deezer cache timestamp for %s: %s", key, exc)
 
     if not dz_id and resolved_artist and resolved_album:
         live_id, live_cover = _resolve_deezer_album_live(resolved_artist, resolved_album)
@@ -378,7 +380,8 @@ def api_vibe(req: VibeReq) -> dict:
                 out = out.pooler_output
             qvec = out.detach().cpu().numpy().astype(np.float32)[0]
         qvec /= max(float(np.linalg.norm(qvec)), 1e-8)
-    except Exception:
+    except Exception as exc:
+        logger.warning("CLAP text embedding unavailable for vibe search (falling back to metadata): %s", exc)
         qvec = None
 
     ppr_max = max((v["score"] for v in towers["ppr"].values()), default=1.0) or 1.0

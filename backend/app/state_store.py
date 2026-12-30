@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Iterable
 
 from config import get_settings
+from logging_config import get_logger
+
+logger = get_logger("state_store")
 
 _INITIAL_SETTINGS = get_settings()
 ROOT = _INITIAL_SETTINGS.repo_root
@@ -119,8 +122,8 @@ def _migrate_from_duckdb(sqlite_con: sqlite3.Connection, duckdb_path: Path) -> N
                     """,
                     (r[0], r[1], r[2], r[3], r[4] or _now_iso()),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Skipping legacy DuckDB user_triage migration: %s", exc)
         try:
             runs = dcon.execute("""
                 select run_id, playlist_name, spotify_url, album_count, cast(created_at as varchar)
@@ -134,11 +137,11 @@ def _migrate_from_duckdb(sqlite_con: sqlite3.Connection, duckdb_path: Path) -> N
                     """,
                     (r[0], r[1], r[2], r[3], r[4] or _now_iso()),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Skipping legacy DuckDB playlist_runs migration: %s", exc)
         dcon.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Legacy DuckDB state migration failed for %s: %s", duckdb_path, exc)
 
 
 def _now_iso() -> str:
@@ -496,7 +499,8 @@ def get_playlist_cache(playlist_id: str, db_path: Path | None = None) -> dict | 
             return None
         try:
             albums = json.loads(row["albums_json"])
-        except Exception:
+        except Exception as exc:
+            logger.warning("Corrupt playlist cache JSON for %s: %s", playlist_id, exc)
             return None
         return {
             "playlist_id": row["playlist_id"],
@@ -754,7 +758,8 @@ def get_musicdb_staged(db_path: Path | None = None) -> list[dict]:
             d = dict(r)
             try:
                 d["row"] = json.loads(d.pop("row_json"))
-            except Exception:
+            except Exception as exc:
+                logger.warning("Corrupt musicdb_staging JSON for %s: %s", d.get("canonical_album_key"), exc)
                 d["row"] = {}
             out.append(d)
         return out
@@ -769,7 +774,8 @@ def _write_musicdb_pending(con: sqlite3.Connection, pending_path: Path) -> None:
         d = dict(r)
         try:
             d["row"] = json.loads(d.pop("row_json"))
-        except Exception:
+        except Exception as exc:
+            logger.warning("Corrupt musicdb_staging JSON while exporting pending file: %s", exc)
             d["row"] = {}
         payload.append(d)
     pending_path.parent.mkdir(parents=True, exist_ok=True)

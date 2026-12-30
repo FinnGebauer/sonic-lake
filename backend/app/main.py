@@ -8,10 +8,12 @@ import signal
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 APP_DIR = Path(__file__).resolve().parent
@@ -21,9 +23,29 @@ if str(APP_DIR) not in sys.path:
 import state_store  # noqa: E402
 from config import get_settings  # noqa: E402
 from deps import get_con, get_towers, get_vault_meta  # noqa: E402
-from routers import concerts, discover, galaxy, spotify, vault  # noqa: E402
+from logging_config import configure_logging, get_logger  # noqa: E402
+from routers import concerts, discover, galaxy, spotify, system, vault  # noqa: E402
 
-app = FastAPI(title="Sonic Lake API", version="3.0.0")
+logger = get_logger("main")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    log_file = configure_logging()
+    logger.info(
+        "Starting Sonic Lake v3.0.0 | data_dir=%s | vault_dir=%s | log_file=%s",
+        settings.data_dir,
+        settings.vault_dir,
+        log_file,
+    )
+    state_store.init_state_store(duckdb_path=settings.duckdb_path)
+    get_towers()
+    yield
+    logger.info("Stopping Sonic Lake v3.0.0")
+
+
+app = FastAPI(title="Sonic Lake API", version="3.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
@@ -33,18 +55,27 @@ app.add_middleware(
 
 
 @app.middleware("http")
-async def no_cache_html(request: Request, call_next):
-    response = await call_next(request)
-    if request.url.path in ("/", "/index.html"):
+async def request_logging_and_headers(request: Request, call_next):
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.exception("Unhandled error on %s %s (%.1f ms)", request.method, request.url.path, elapsed_ms)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    path = request.url.path
+    if path in ("/", "/index.html"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    if path.startswith("/api/"):
+        if response.status_code >= 500:
+            logger.error("%s %s -> %d (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
+        elif response.status_code >= 400:
+            logger.warning("%s %s -> %d (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
+        elif elapsed_ms >= 1000.0:
+            logger.warning("Slow request %s %s -> %d (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
     return response
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    settings = get_settings()
-    state_store.init_state_store(duckdb_path=settings.duckdb_path)
-    get_towers()
 
 
 @app.get("/api/health")
@@ -97,6 +128,7 @@ app.include_router(galaxy.router)
 app.include_router(concerts.router)
 app.include_router(spotify.router)
 app.include_router(vault.router)
+app.include_router(system.router)
 
 DIST_DIR = get_settings().frontend_dist_dir
 if DIST_DIR.exists():

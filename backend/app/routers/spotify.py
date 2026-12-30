@@ -13,9 +13,11 @@ from pydantic import BaseModel
 import state_store
 from config import get_settings
 from deps import USER_AGENT, get_con, get_spotify_user
+from logging_config import get_logger
 from text_norm import make_canonical_key, norm_text
 
 router = APIRouter()
+logger = get_logger("spotify")
 
 _GERMAN_MONTHS = [
     "Januar", "Februar", "März", "April", "Mai", "Juni",
@@ -111,7 +113,8 @@ def _fetch_live_lb_listens(username: str | None = None, force: bool = False) -> 
                     parsed.append((an, ck, tn))
             _LB_LIVE_CACHE = (now + 300.0, parsed)
             return parsed, True
-    except Exception:
+    except Exception as exc:
+        logger.warning("Live ListenBrainz fetch failed for user %s: %s", username, exc)
         return (_LB_LIVE_CACHE[1] if _LB_LIVE_CACHE else []), False
 
 
@@ -267,7 +270,8 @@ def api_spotify_playlist_albums(
     try:
         meta_hdr = sp.req("GET", f"playlists/{playlist_id}", params={"fields": "snapshot_id,tracks.total"})
         snap_id = meta_hdr.get("snapshot_id") or ""
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed fetching Spotify snapshot_id for playlist %s: %s", playlist_id, exc)
         snap_id = ""
 
     cached = None if force_spotify else state_store.get_playlist_cache(playlist_id)

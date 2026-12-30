@@ -338,3 +338,66 @@ def test_settings_precedence_and_state_store_isolation(tmp_path: Path) -> None:
             else:
                 os.environ[k] = v
         config.reset_settings()
+
+
+def test_logging_ring_buffer_and_system_status(tmp_path: Path) -> None:
+    import os
+
+    import config
+    import logging_config
+    from routers import system
+
+    keys = (
+        "SONIC_LAKE_DATA_DIR",
+        "SONIC_LAKE_LOG_DIR",
+        "SONIC_LAKE_VAULT_DIR",
+        "SPOTIFY_CLIENT_ID",
+        "SPOTIFY_CLIENT_SECRET",
+        "LISTENBRAINZ_TOKEN",
+    )
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ["SONIC_LAKE_DATA_DIR"] = str(tmp_path)
+        os.environ["SONIC_LAKE_VAULT_DIR"] = str(tmp_path / "vault")
+        os.environ.pop("SONIC_LAKE_LOG_DIR", None)
+        os.environ["SPOTIFY_CLIENT_ID"] = "fake-id"
+        os.environ["SPOTIFY_CLIENT_SECRET"] = "super-secret-xyz"
+        os.environ["LISTENBRAINZ_TOKEN"] = "lb-secret-abc"
+        config.reset_settings()
+
+        logging_config.clear_recent_issues()
+        log_file = logging_config.configure_logging(force=True)
+        log = logging_config.get_logger("test")
+        log.info("routine startup info")
+        log.warning("synthetic parquet hiccup")
+
+        # Flush rotating file handler
+        for h in logging_config.logging.getLogger(logging_config.ROOT_LOGGER_NAME).handlers:
+            h.flush()
+
+        text = log_file.read_text(encoding="utf-8")
+        assert "INFO" in text and "routine startup info" in text
+        assert "WARNING" in text and "synthetic parquet hiccup" in text
+
+        issues = logging_config.get_recent_issues()
+        assert len(issues) == 1
+        assert issues[0]["level"] == "WARNING"
+        assert "synthetic parquet hiccup" in issues[0]["message"]
+
+        status = system.api_system_status()
+        serialized = json.dumps(status)
+        assert status["status"] == "degraded"  # no duckdb in empty tmp_path
+        assert status["integrations"]["spotify_configured"] is True
+        assert status["integrations"]["listenbrainz_token_configured"] is True
+        assert "super-secret-xyz" not in serialized
+        assert "lb-secret-abc" not in serialized
+        assert status["recent_issue_count"] == 1
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        config.reset_settings()
+        logging_config.clear_recent_issues()
+        logging_config.configure_logging(force=True)

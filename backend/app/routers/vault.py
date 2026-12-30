@@ -20,8 +20,10 @@ import ingest_vault
 import state_store
 from config import get_settings
 from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_vault_meta
+from logging_config import get_logger
 
 router = APIRouter()
+logger = get_logger("vault")
 
 AUDIO_MIME = {
     ".flac": "audio/flac",
@@ -487,8 +489,8 @@ def api_vault_audit() -> dict:
                     })
                 else:
                     bc_nyp_quiet_count += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed reading Bandcamp fan collection for ownership audit (%s): %s", fan_pq.name, exc)
         finally:
             bcon.close()
     bc_not_downloaded_high.sort(key=lambda x: (x["is_fav"], x["in_musicdb"], x["plays"]), reverse=True)

@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  Activity,
   Disc3,
   Compass,
   Ticket,
@@ -23,6 +24,15 @@ import ConcertsView from "./components/ConcertsView.jsx";
 import PlaylistView from "./components/PlaylistView.jsx";
 import VaultView from "./components/VaultView.jsx";
 import SpotlightModal from "./components/SpotlightModal.jsx";
+import SystemHealthDrawer from "./components/SystemHealthDrawer.tsx";
+import {
+  getCopenhagenTours,
+  getHealth,
+  getSystemStatus,
+  postShutdown,
+  postTriage,
+} from "./api/client.ts";
+import { useAudioPlayer } from "./hooks/useAudioPlayer.ts";
 import { hiResCover } from "./utils/coverUrl.js";
 
 function fmtPlayerTime(sec) {
@@ -41,21 +51,31 @@ export default function App() {
   const [discoverSeed, setDiscoverSeed] = useState(null);
   const [concertFocusQuery, setConcertFocusQuery] = useState("");
   const [health, setHealth] = useState(null);
+  const [systemStatus, setSystemStatus] = useState(null);
+  const [healthDrawerOpen, setHealthDrawerOpen] = useState(false);
   const [concertsCache, setConcertsCache] = useState([]);
   const [concertBadge, setConcertBadge] = useState(null);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [playlistsData, setPlaylistsData] = useState(null);
-
-  // Global Audio Player (30s Deezer previews + full-album lossless Vault playback)
-  const audioRef = useRef(null);
-  const preloadRef = useRef(null);
-  const scrobbleRef = useRef({ trackId: null, startedAt: 0, scrobbled: false });
-  const [nowPlaying, setNowPlaying] = useState(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [curTime, setCurTime] = useState(0);
-  const [durTime, setDurTime] = useState(0);
-  const [scrobbledTrackId, setScrobbledTrackId] = useState(null);
   const [tracklistOpen, setTracklistOpen] = useState(false);
+
+  const isDesktopApp = typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+
+  // Dual-deck gapless audio player (lossless Vault + 30s previews + macOS Media Keys + resume)
+  const {
+    nowPlaying,
+    isPlaying,
+    curTime,
+    durTime,
+    volume,
+    scrobbledTrackId,
+    togglePlayPause,
+    seekTo,
+    setVolume,
+    playVaultAlbum,
+    playAlbum,
+    switchTrack,
+  } = useAudioPlayer();
 
   async function refreshPlaylists(force = false) {
     try {
@@ -66,11 +86,13 @@ export default function App() {
 
   async function refreshMeta() {
     try {
-      const [h, c] = await Promise.all([
-        fetch("/api/health").then(r => r.json()),
-        fetch("/api/copenhagen-tours").then(r => r.json()).catch(() => null),
+      const [h, c, s] = await Promise.all([
+        getHealth(),
+        getCopenhagenTours(false).catch(() => null),
+        getSystemStatus().catch(() => null),
       ]);
       setHealth(h);
+      if (s) setSystemStatus(s);
       if (c?.matches) {
         setConcertsCache(c.matches);
         const visibleCount = c.matches.filter(m => m.rsvp_status !== "hidden" && m.rsvp_status !== "cant_go").length;
@@ -86,36 +108,7 @@ export default function App() {
     refreshPlaylists(false);
   }, []);
 
-  // macOS Media Keys / Control Center / AirPods support via Media Session API
-  useEffect(() => {
-    if (!("mediaSession" in navigator) || !nowPlaying) return;
-    const tr = nowPlaying.tracks?.[nowPlaying.idx];
-    const artUrl = nowPlaying.cover
-      ? nowPlaying.cover.startsWith("http")
-        ? hiResCover(nowPlaying.cover)
-        : `${window.location.origin}${nowPlaying.cover}`
-      : "";
-    try {
-      navigator.mediaSession.metadata = new window.MediaMetadata({
-        title: tr?.title || nowPlaying.album,
-        artist: nowPlaying.artist || "",
-        album: nowPlaying.album || "",
-        artwork: artUrl ? [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }] : [],
-      });
-      navigator.mediaSession.setActionHandler("play", () => audioRef.current?.play().catch(() => {}));
-      navigator.mediaSession.setActionHandler("pause", () => audioRef.current?.pause());
-      navigator.mediaSession.setActionHandler(
-        "previoustrack",
-        nowPlaying.idx > 0 ? () => switchTrack(nowPlaying.idx - 1) : null
-      );
-      navigator.mediaSession.setActionHandler(
-        "nexttrack",
-        nowPlaying.idx + 1 < (nowPlaying.tracks?.length || 0) ? () => switchTrack(nowPlaying.idx + 1) : null
-      );
-    } catch (_) {}
-  }, [nowPlaying]);
-
-  // Spacebar toggles preview play/pause; ⌘K / Ctrl+K opens Spotlight
+  // Spacebar toggles play/pause; ⌘K / Ctrl+K opens Spotlight
   useEffect(() => {
     function onKey(e) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -128,200 +121,18 @@ export default function App() {
         return;
       }
       if (e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
-        if (audioRef.current && nowPlaying) {
+        if (nowPlaying) {
           e.preventDefault();
-          if (audioRef.current.paused) audioRef.current.play();
-          else audioRef.current.pause();
+          togglePlayPause();
         }
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [nowPlaying, spotlightOpen]);
-
-  function fireVaultPlayingNow(track) {
-    if (!track?.id) return;
-    scrobbleRef.current = {
-      trackId: track.id,
-      startedAt: Math.floor(Date.now() / 1000),
-      scrobbled: false,
-    };
-    setScrobbledTrackId(null);
-    fetch("/api/vault/scrobble", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ track_id: track.id, mode: "playing_now" }),
-    }).catch(() => {});
-  }
-
-  function preloadNextVaultTrack(tracks, idx) {
-    const next = tracks?.[idx + 1];
-    if (preloadRef.current) {
-      preloadRef.current.src = next?.stream_url || "";
-      if (next?.stream_url) preloadRef.current.load();
-    }
-  }
-
-  function playVaultAlbum(alb, trackIdx = 0) {
-    if (!alb?.tracks?.length) return false;
-    const safeIdx = Math.max(0, Math.min(trackIdx, alb.tracks.length - 1));
-    if (
-      nowPlaying?.source === "vault" &&
-      nowPlaying.vault_album_id === alb.vault_album_id &&
-      nowPlaying.idx === safeIdx &&
-      audioRef.current
-    ) {
-      if (audioRef.current.paused) audioRef.current.play().catch(() => {});
-      else audioRef.current.pause();
-      return true;
-    }
-    const tr = alb.tracks[safeIdx];
-    const nextState = {
-      source: "vault",
-      vault_album_id: alb.vault_album_id,
-      key: alb.canonical_album_key,
-      artist: alb.artist,
-      album: alb.album,
-      cover: alb.cover_url,
-      format_badge: alb.format_badge,
-      is_lossless: alb.is_lossless,
-      tracks: alb.tracks,
-      idx: safeIdx,
-    };
-    setNowPlaying(nextState);
-    setCurTime(0);
-    setDurTime(tr.duration_s || 0);
-    fireVaultPlayingNow(tr);
-    preloadNextVaultTrack(alb.tracks, safeIdx);
-    setTimeout(() => {
-      if (audioRef.current) {
-        audioRef.current.src = tr.stream_url;
-        audioRef.current.play().catch(() => {});
-      }
-    }, 15);
-    return true;
-  }
-
-  async function playVaultById(vaultAlbumId) {
-    try {
-      const r = await fetch("/api/vault/albums");
-      if (!r.ok) return false;
-      const d = await r.json();
-      const alb = (d.albums || []).find(a => a.vault_album_id === vaultAlbumId);
-      if (alb) return playVaultAlbum(alb, 0);
-    } catch (_) {}
-    return false;
-  }
-
-  async function playAlbum(item, trackIdx = 0) {
-    try {
-      if (item.owned_vault && item.vault_album_id) {
-        const ok = await playVaultById(item.vault_album_id);
-        if (ok) return true;
-      }
-      const key = item.canonical_album_key || item.key;
-      if (nowPlaying && nowPlaying.source !== "vault" && nowPlaying.key === key && nowPlaying.tracks?.length) {
-        if (trackIdx !== nowPlaying.idx && nowPlaying.tracks[trackIdx]) {
-          switchTrack(trackIdx);
-        } else if (audioRef.current) {
-          if (audioRef.current.paused) audioRef.current.play().catch(() => {});
-          else audioRef.current.pause();
-        }
-        return true;
-      }
-      const qs = new URLSearchParams({ key });
-      if (item.artist) qs.set("artist", item.artist);
-      if (item.album) qs.set("album", item.album);
-      const res = await fetch(`/api/preview?${qs}`);
-      if (!res.ok) return false;
-      const data = await res.json();
-      if (!data.tracks?.length) return false;
-      const safeIdx = Math.min(trackIdx, data.tracks.length - 1);
-      setNowPlaying({
-        source: "preview",
-        key,
-        artist: item.artist,
-        album: item.album,
-        cover: data.cover || item.cover_url,
-        tracks: data.tracks,
-        idx: safeIdx,
-      });
-      setCurTime(0);
-      setDurTime(30);
-      setTimeout(() => {
-        if (audioRef.current) {
-          audioRef.current.src = data.tracks[safeIdx].preview;
-          audioRef.current.play().catch(() => {});
-        }
-      }, 20);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function switchTrack(idx) {
-    if (!nowPlaying || !nowPlaying.tracks[idx]) return;
-    const tr = nowPlaying.tracks[idx];
-    setNowPlaying({ ...nowPlaying, idx });
-    setCurTime(0);
-    setDurTime(nowPlaying.source === "vault" ? tr.duration_s || 0 : 30);
-    if (nowPlaying.source === "vault") {
-      fireVaultPlayingNow(tr);
-      preloadNextVaultTrack(nowPlaying.tracks, idx);
-    }
-    if (audioRef.current) {
-      audioRef.current.src = nowPlaying.source === "vault" ? tr.stream_url : tr.preview;
-      audioRef.current.play().catch(() => {});
-    }
-  }
-
-  function handleAudioTimeUpdate() {
-    const a = audioRef.current;
-    if (!a) return;
-    const t = a.currentTime || 0;
-    const d = (Number.isFinite(a.duration) && a.duration > 0 ? a.duration : durTime) || 0;
-    setCurTime(t);
-    if (Number.isFinite(a.duration) && a.duration > 0 && a.duration !== durTime) {
-      setDurTime(a.duration);
-    }
-    if (nowPlaying?.source === "vault" && !scrobbleRef.current.scrobbled && scrobbleRef.current.trackId) {
-      const threshold = d >= 30 ? Math.min(d * 0.5, 240) : Math.max(10, d * 0.8);
-      if (d >= 10 && t >= threshold) {
-        scrobbleRef.current.scrobbled = true;
-        const tid = scrobbleRef.current.trackId;
-        fetch("/api/vault/scrobble", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            track_id: tid,
-            mode: "single",
-            listened_at: scrobbleRef.current.startedAt,
-          }),
-        })
-          .then(r => r.json())
-          .then(res => {
-            if (res?.ok) setScrobbledTrackId(tid);
-          })
-          .catch(() => {});
-      }
-    }
-  }
-
-  function handleAudioEnded() {
-    if (nowPlaying?.source === "vault" && nowPlaying.idx + 1 < nowPlaying.tracks.length) {
-      switchTrack(nowPlaying.idx + 1);
-    } else {
-      setIsPlaying(false);
-    }
-  }
+  }, [nowPlaying, spotlightOpen, togglePlayPause]);
 
   async function triageAlbum(key, status, artist, album) {
-    await fetch("/api/triage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ canonical_album_key: key, status, artist, album }),
-    });
+    await postTriage({ canonical_album_key: key, status, artist, album });
     refreshMeta();
   }
 
@@ -562,20 +373,43 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bottom Server Control */}
-        <div className="pt-3 border-t sl-divider">
+        {/* Bottom System Health & Server Controls */}
+        <div className="pt-3 border-t sl-divider space-y-1.5">
           <button
-            onClick={async () => {
-              if (window.confirm("Stop the local Sonic Lake server?")) {
-                await fetch("/api/shutdown", { method: "POST" }).catch(() => {});
-                window.close();
-              }
-            }}
-            className="sl-btn-ghost w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] hover:text-[var(--sl-bad)]"
-            title="Stop local Sonic Lake server"
+            onClick={() => setHealthDrawerOpen(true)}
+            className="sl-btn-ghost w-full flex items-center justify-between px-2.5 py-1.5 text-[11px]"
+            title="Inspect engine diagnostics, data freshness, and logs"
           >
-            <Power className="w-3 h-3" /> Stop Server
+            <span className="flex items-center gap-1.5">
+              <Activity className="w-3 h-3" style={{ color: systemStatus?.recent_issue_count ? "#fbbf24" : "var(--sl-good)" }} />
+              <span>System Health</span>
+            </span>
+            <span
+              className="sl-mono text-[10px] px-1.5 py-0 rounded"
+              style={
+                systemStatus?.recent_issue_count
+                  ? { background: "rgba(245, 158, 11, 0.16)", color: "#fbbf24" }
+                  : { background: "var(--sl-good-soft)", color: "var(--sl-good)" }
+              }
+            >
+              {systemStatus?.recent_issue_count ? `${systemStatus.recent_issue_count} warn` : "OK"}
+            </span>
           </button>
+
+          {!isDesktopApp && (
+            <button
+              onClick={async () => {
+                if (window.confirm("Stop the local Sonic Lake server?")) {
+                  await postShutdown().catch(() => {});
+                  window.close();
+                }
+              }}
+              className="sl-btn-ghost w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] hover:text-[var(--sl-bad)]"
+              title="Stop local Sonic Lake server"
+            >
+              <Power className="w-3 h-3" /> Stop Server
+            </button>
+          )}
         </div>
       </aside>
 
@@ -660,6 +494,13 @@ export default function App() {
         }}
       />
 
+      {/* System Health Diagnostics Drawer */}
+      <SystemHealthDrawer
+        open={healthDrawerOpen}
+        onClose={() => setHealthDrawerOpen(false)}
+        onStatusLoaded={s => setSystemStatus(s)}
+      />
+
       {/* Context-Aware Hi-Fi Audio Bar (30s Previews + Lossless Full-Album Vault Player) */}
       {(nowPlaying || tab === "discover" || tab === "playlist" || tab === "observatory" || tab === "vault") && (
         <footer
@@ -667,15 +508,6 @@ export default function App() {
           style={{ background: "color-mix(in srgb, var(--sl-rail) 95%, transparent)" }}
         >
           <div className="max-w-[1600px] mx-auto flex items-center justify-between gap-4">
-            <audio
-              ref={audioRef}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onTimeUpdate={handleAudioTimeUpdate}
-              onLoadedMetadata={handleAudioTimeUpdate}
-              onEnded={handleAudioEnded}
-            />
-            <audio ref={preloadRef} preload="auto" style={{ display: "none" }} />
             {nowPlaying ? (
               <>
                 <button
@@ -732,14 +564,14 @@ export default function App() {
                         <SkipBack className="w-3.5 h-3.5" />
                       </button>
                       <button
-                        onClick={() => (isPlaying ? audioRef.current?.pause() : audioRef.current?.play())}
+                        onClick={togglePlayPause}
                         className="sl-btn-accent w-8 h-8 rounded-full flex items-center justify-center shrink-0"
                         title="Spacebar to play/pause"
                       >
                         {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
                       </button>
                       <button
-                        onClick={() => switchTrack(Math.min(nowPlaying.tracks.length - 1, nowPlaying.idx + 1))}
+                        onClick={() => switchTrack(Math.min(nowPlaying.tracks.length - 1, nowPlaying.idx + 1), true)}
                         disabled={nowPlaying.idx >= nowPlaying.tracks.length - 1}
                         className="sl-btn-ghost p-1.5 disabled:opacity-30"
                         title="Next track"
@@ -755,16 +587,26 @@ export default function App() {
                         max={Math.max(1, durTime || 1)}
                         step={0.5}
                         value={Math.min(curTime, durTime || 1)}
-                        onChange={e => {
-                          const v = Number(e.target.value);
-                          setCurTime(v);
-                          if (audioRef.current) audioRef.current.currentTime = v;
-                        }}
+                        onChange={e => seekTo(Number(e.target.value))}
                         className="w-full h-1 cursor-pointer"
                         style={{ accentColor: "var(--sl-accent-2)" }}
                         aria-label="Seek track position"
                       />
                       <span className="sl-mono text-[10px] sl-muted w-9 shrink-0">{fmtPlayerTime(durTime)}</span>
+                    </div>
+                    <div className="hidden lg:flex items-center gap-1.5 w-24 shrink-0" title={`Volume ${Math.round(volume * 100)}%`}>
+                      <Volume2 className="w-3.5 h-3.5 sl-muted shrink-0" />
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={volume}
+                        onChange={e => setVolume(Number(e.target.value))}
+                        className="w-full h-1 cursor-pointer"
+                        style={{ accentColor: "var(--sl-accent)" }}
+                        aria-label="Volume"
+                      />
                     </div>
                     <button
                       onClick={() => setTracklistOpen(v => !v)}
@@ -779,7 +621,7 @@ export default function App() {
                 ) : (
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => (isPlaying ? audioRef.current?.pause() : audioRef.current?.play())}
+                      onClick={togglePlayPause}
                       className="sl-btn-accent w-8 h-8 rounded-full flex items-center justify-center shrink-0"
                       title="Spacebar to play/pause"
                     >
@@ -874,16 +716,6 @@ export default function App() {
             </div>
           )}
         </footer>
-      )}
-      {!nowPlaying && tab !== "discover" && tab !== "playlist" && tab !== "observatory" && tab !== "vault" && (
-        <audio
-          ref={audioRef}
-          onPlay={() => setIsPlaying(true)}
-          onPause={() => setIsPlaying(false)}
-          onTimeUpdate={handleAudioTimeUpdate}
-          onLoadedMetadata={handleAudioTimeUpdate}
-          onEnded={handleAudioEnded}
-        />
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours test lint build-ui build-desktop install-desktop
+.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours test lint gen-types build-ui build-desktop install-desktop
 
 setup:
 	uv sync --extra ml
@@ -27,8 +27,11 @@ test:
 lint:
 	uv run ruff check backend/app tests/
 
+gen-types:
+	uv run python scripts/export_openapi.py
+
 build-ui:
-	PATH="/opt/homebrew/bin:$$PATH" npm --prefix frontend run build
+	PATH="/opt/homebrew/bin:$$PATH" npm --prefix frontend run typecheck && PATH="/opt/homebrew/bin:$$PATH" npm --prefix frontend run build
 
 dbt:
 	cd dbt && uv run dbt seed --profiles-dir . && uv run dbt run --profiles-dir . && uv run dbt test --profiles-dir .

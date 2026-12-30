@@ -1,0 +1,671 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Play,
+  Pause,
+  Disc3,
+  BookOpen,
+  RefreshCw,
+  Search,
+  Shuffle,
+  List,
+  Layers,
+  Sparkles,
+  ExternalLink,
+  X,
+  HardDrive,
+  CheckCircle2,
+  FolderInput,
+  ChevronDown,
+  ChevronRight,
+} from "lucide-react";
+import CoverFlow from "./CoverFlow.jsx";
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+function fmtAlbumDur(sec) {
+  const mins = Math.round((sec || 0) / 60);
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return `${h}h ${m}m`;
+  }
+  return `${mins} min`;
+}
+
+function fmtSize(bytes) {
+  const gb = (bytes || 0) / (1024 ** 3);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  return `${((bytes || 0) / (1024 ** 2)).toFixed(0)} MB`;
+}
+
+export default function VaultView({
+  onPlayVault,
+  nowPlaying,
+  isPlaying,
+  onJumpToGalaxy,
+  onVaultChanged,
+}) {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [rescanning, setRescanning] = useState(false);
+  const [viewMode, setViewMode] = useState("coverflow"); // 'coverflow' | 'list'
+  const [fmtFilter, setFmtFilter] = useState("all"); // 'all' | 'flac' | 'mp3' | 'booklets'
+  const [sortBy, setSortBy] = useState("artist"); // 'artist' | 'year' | 'plays' | 'recent'
+  const [query, setQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [expandedListId, setExpandedListId] = useState(null);
+  const [bookletAlbum, setBookletAlbum] = useState(null);
+  const [activeExtraIdx, setActiveExtraIdx] = useState(0);
+  const [toast, setToast] = useState("");
+
+  async function loadVault() {
+    try {
+      const r = await fetch("/api/vault/albums");
+      if (r.ok) {
+        const d = await r.json();
+        setData(d);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadVault();
+  }, []);
+
+  async function handleRescan() {
+    setRescanning(true);
+    setToast("");
+    try {
+      const r = await fetch("/api/vault/rescan", { method: "POST" });
+      const d = await r.json();
+      if (r.ok) {
+        setToast(`✓ Rescanned Vault: ${d.albums} albums (${d.tracks} tracks)`);
+        await loadVault();
+        onVaultChanged?.();
+      }
+    } finally {
+      setRescanning(false);
+    }
+  }
+
+  const albums = useMemo(() => {
+    const raw = data?.albums || [];
+    const q = query.trim().toLowerCase();
+    const filtered = raw.filter(a => {
+      if (fmtFilter === "flac" && !a.is_lossless) return false;
+      if (fmtFilter === "mp3" && a.is_lossless) return false;
+      if (fmtFilter === "booklets" && !(a.booklet_count > 0)) return false;
+      if (q && !`${a.artist} ${a.album} ${a.label || ""} ${a.genres || ""}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+    const sorted = [...filtered];
+    if (sortBy === "year") {
+      sorted.sort((a, b) => (b.year || 0) - (a.year || 0) || a.artist.localeCompare(b.artist));
+    } else if (sortBy === "plays") {
+      sorted.sort((a, b) => (b.plays || 0) - (a.plays || 0) || a.artist.localeCompare(b.artist));
+    } else if (sortBy === "recent") {
+      sorted.sort((a, b) => (b.added_at || 0) - (a.added_at || 0));
+    } else {
+      sorted.sort((a, b) => a.artist.localeCompare(b.artist) || (a.year || 0) - (b.year || 0));
+    }
+    return sorted;
+  }, [data, fmtFilter, sortBy, query]);
+
+  useEffect(() => {
+    if (activeIdx >= albums.length) setActiveIdx(0);
+  }, [albums.length]);
+
+  const activeAlbum = albums[Math.min(activeIdx, Math.max(0, albums.length - 1))] || null;
+  const summary = data?.summary;
+
+  function spinRandom() {
+    if (!albums.length) return;
+    const next = Math.floor(Math.random() * albums.length);
+    setActiveIdx(next);
+    onPlayVault?.(albums[next], 0);
+  }
+
+  function openBooklets(alb) {
+    setBookletAlbum(alb);
+    // Prefer first PDF or non-cover scan if available
+    const extras = alb.extras || [];
+    const firstDoc = extras.findIndex(e => e.kind === "pdf");
+    const firstNonCover = extras.findIndex(e => e.name.toLowerCase() !== "cover.jpg");
+    setActiveExtraIdx(firstDoc >= 0 ? firstDoc : firstNonCover >= 0 ? firstNonCover : 0);
+  }
+
+  if (loading) {
+    return <div className="sl-panel py-20 text-center text-xs sl-muted">Scanning your owned Vault...</div>;
+  }
+
+  if (!data?.albums?.length) {
+    return (
+      <div className="sl-panel p-10 text-center space-y-3">
+        <HardDrive className="w-8 h-8 mx-auto sl-muted" />
+        <div className="sl-display text-lg">Your Owned Vault is empty</div>
+        <p className="text-xs sl-muted max-w-md mx-auto">
+          Drop Bandcamp FLAC ZIPs or XLD CD rips into <code className="sl-mono">~/Music/Vault/_inbox</code> and they will appear here automatically.
+        </p>
+        <button onClick={handleRescan} disabled={rescanning} className="sl-btn-accent px-4 py-1.5 text-xs">
+          {rescanning ? "Scanning..." : "Rescan ~/Music/Vault"}
+        </button>
+      </div>
+    );
+  }
+
+  const playingVaultId = nowPlaying?.source === "vault" ? nowPlaying.vault_album_id : null;
+
+  return (
+    <div className="space-y-4">
+      {/* Top Vault Header & Stats Bar */}
+      <div className="sl-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h1 className="sl-display text-lg font-semibold flex items-center gap-2">
+              <HardDrive className="w-4 h-4" style={{ color: "var(--sl-accent-2)" }} />
+              Owned Vault
+            </h1>
+            {summary && (
+              <span className="sl-mono text-[11px] sl-muted">
+                {summary.total_albums} albums ·{" "}
+                <span style={{ color: "var(--sl-accent-2)" }}>{summary.lossless_count} FLAC</span> ·{" "}
+                {summary.lossy_count} MP3 · {summary.total_tracks} tracks · {fmtSize(summary.total_bytes)}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] sl-muted">
+            <span className="flex items-center gap-1">
+              <FolderInput className="w-3 h-3 opacity-75" />
+              Drop Bandcamp ZIPs or CD rips into <code className="sl-mono text-[10px]">~/Music/Vault/_inbox</code>
+            </span>
+            {summary?.listenbrainz_scrobble_ready && (
+              <span className="sl-mono text-[10px] flex items-center gap-1" style={{ color: "var(--sl-good)" }}>
+                <CheckCircle2 className="w-3 h-3" /> ListenBrainz Scrobble ON
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button onClick={spinRandom} className="sl-btn-ghost px-2.5 py-1.5 text-xs flex items-center gap-1.5" title="Spin a random owned album">
+            <Shuffle className="w-3.5 h-3.5" style={{ color: "var(--sl-accent-2)" }} /> Spin Random
+          </button>
+          <button
+            onClick={handleRescan}
+            disabled={rescanning}
+            className="sl-btn-ghost px-2.5 py-1.5 text-xs flex items-center gap-1.5"
+            title="Re-scan ~/Music/Vault/Library"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${rescanning ? "animate-spin" : ""}`} />
+            {rescanning ? "Scanning..." : "Rescan"}
+          </button>
+          <div className="sl-pill-bar flex items-center p-0.5 text-xs">
+            <button
+              onClick={() => setViewMode("coverflow")}
+              className="px-2.5 py-1 rounded flex items-center gap-1 transition"
+              style={viewMode === "coverflow" ? { background: "var(--sl-accent)", color: "var(--sl-accent-fg)" } : { color: "var(--sl-muted)" }}
+            >
+              <Layers className="w-3.5 h-3.5" /> Cover Flow
+            </button>
+            <button
+              onClick={() => setViewMode("list")}
+              className="px-2.5 py-1 rounded flex items-center gap-1 transition"
+              style={viewMode === "list" ? { background: "var(--sl-accent)", color: "var(--sl-accent-fg)" } : { color: "var(--sl-muted)" }}
+            >
+              <List className="w-3.5 h-3.5" /> List
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {toast && (
+        <div
+          className="sl-mono text-xs px-3 py-2 rounded"
+          style={{ background: "var(--sl-good-soft)", border: "1px solid var(--sl-good-border)", color: "var(--sl-good)" }}
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Filter + Search + Sort Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="sl-pill-bar flex items-center p-0.5">
+            {[
+              ["all", `All (${data.albums.length})`],
+              ["flac", `FLAC (${summary?.lossless_count || 0})`],
+              ["mp3", `MP3 (${summary?.lossy_count || 0})`],
+              ["booklets", "Booklets / Scans"],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                onClick={() => {
+                  setFmtFilter(k);
+                  setActiveIdx(0);
+                }}
+                className="px-2.5 py-1 rounded text-[11px] font-medium transition"
+                style={
+                  fmtFilter === k
+                    ? k === "flac"
+                      ? { background: "var(--sl-accent-2)", color: "#14110F" }
+                      : { background: "var(--sl-accent)", color: "var(--sl-accent-fg)" }
+                    : { color: "var(--sl-muted)" }
+                }
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 sl-muted absolute left-2.5 top-2" />
+            <input
+              value={query}
+              onChange={e => {
+                setQuery(e.target.value);
+                setActiveIdx(0);
+              }}
+              placeholder="Filter owned shelf..."
+              className="sl-input pl-7 pr-2.5 py-1 text-xs w-48"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 sl-muted">
+          <span className="sl-mono text-[10px] uppercase">Sort</span>
+          <select
+            value={sortBy}
+            onChange={e => {
+              setSortBy(e.target.value);
+              setActiveIdx(0);
+            }}
+            className="sl-input px-2 py-1 text-xs"
+          >
+            <option value="artist">Artist (A–Z)</option>
+            <option value="year">Release Year (Newest)</option>
+            <option value="plays">Most Played (12y)</option>
+            <option value="recent">Recently Added</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Empty Filter State */}
+      {!albums.length ? (
+        <div className="sl-panel py-14 text-center text-xs sl-muted">No owned albums match that filter.</div>
+      ) : viewMode === "coverflow" ? (
+        <div className="space-y-4">
+          <CoverFlow
+            items={albums}
+            activeIndex={activeIdx}
+            onChangeIndex={setActiveIdx}
+            onCenterClick={alb => onPlayVault?.(alb, 0)}
+            playingKey={playingVaultId}
+            getKey={alb => alb.vault_album_id}
+            renderCornerBadge={alb => (
+              <>
+                <span
+                  className="sl-mono text-[10px] font-semibold px-2 py-0.5 rounded shadow"
+                  style={
+                    alb.is_lossless
+                      ? { background: "rgba(217,164,65,0.92)", color: "#14110F" }
+                      : { background: "rgba(20,17,15,0.86)", color: "#CFC7BC", border: "1px solid var(--sl-border-strong)" }
+                  }
+                >
+                  {alb.format_badge}
+                </span>
+                {alb.booklet_count > 0 && (
+                  <span
+                    className="sl-mono text-[10px] px-1.5 py-0.5 rounded shadow"
+                    style={{ background: "rgba(20,17,15,0.86)", color: "var(--sl-info)", border: "1px solid var(--sl-info-border)" }}
+                  >
+                    +{alb.booklet_count} scans
+                  </span>
+                )}
+              </>
+            )}
+            renderBottomStrip={alb => {
+              const isThisAlbum = playingVaultId === alb.vault_album_id;
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="sl-display text-base font-semibold truncate">{alb.album}</span>
+                      {alb.year && <span className="sl-mono text-xs sl-muted">({alb.year})</span>}
+                      <span
+                        className="sl-mono text-[10px] px-1.5 py-0.5 rounded"
+                        style={
+                          alb.is_lossless
+                            ? { background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)", border: "1px solid var(--sl-accent-2-border)" }
+                            : { background: "var(--sl-surface-2)", color: "var(--sl-muted)", border: "1px solid var(--sl-border)" }
+                        }
+                      >
+                        {alb.format_badge}
+                      </span>
+                    </div>
+                    <div className="text-xs sl-text-soft flex flex-wrap items-center gap-2 mt-0.5">
+                      <span className="font-medium">{alb.artist}</span>
+                      <span className="sl-muted">·</span>
+                      <span className="sl-mono text-[11px] sl-muted">
+                        {alb.track_count} tracks · {fmtAlbumDur(alb.total_duration_s)} · {fmtSize(alb.total_bytes)}
+                      </span>
+                      {alb.plays > 0 && (
+                        <>
+                          <span className="sl-muted">·</span>
+                          <span className="sl-mono text-[11px]" style={{ color: "var(--sl-accent)" }}>
+                            {alb.plays} plays{alb.archetype ? ` · ${alb.archetype}` : ""}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      onClick={() => onPlayVault?.(alb, 0)}
+                      className="sl-btn-accent px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+                    >
+                      {isThisAlbum && isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                      {isThisAlbum && isPlaying ? "Pause Album" : isThisAlbum ? "Resume" : "Play Full Album"}
+                    </button>
+                    {alb.extras?.length > 0 && (
+                      <button
+                        onClick={() => openBooklets(alb)}
+                        className="sl-btn-ghost px-3 py-1.5 text-xs flex items-center gap-1.5"
+                        title="View cover art, jacket scans, and PDF booklets"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" style={{ color: "var(--sl-info)" }} />
+                        Art & Booklet ({alb.extras.length})
+                      </button>
+                    )}
+                    {alb.has_clap && onJumpToGalaxy && (
+                      <button
+                        onClick={() => onJumpToGalaxy(alb.artist)}
+                        className="sl-btn-ghost px-2.5 py-1.5 text-xs flex items-center gap-1"
+                        title="Warp to this star in Observatory"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--sl-accent-2)" }} /> Starfield
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            }}
+          />
+
+          {/* Full Interactive Tracklist for Center Album */}
+          {activeAlbum && (
+            <div className="sl-panel p-4">
+              <div className="flex items-center justify-between mb-2.5">
+                <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
+                  Tracklist · {activeAlbum.artist} — {activeAlbum.album}
+                </div>
+                <div className="sl-mono text-[10px] sl-muted truncate max-w-md" title={activeAlbum.folder_rel}>
+                  {activeAlbum.folder_rel}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
+                {(activeAlbum.tracks || []).map((tr, i) => {
+                  const isCurrentTrack =
+                    playingVaultId === activeAlbum.vault_album_id && nowPlaying?.idx === i;
+                  return (
+                    <button
+                      key={tr.id}
+                      onClick={() => onPlayVault?.(activeAlbum, i)}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
+                      style={
+                        isCurrentTrack
+                          ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
+                          : { border: "1px solid transparent" }
+                      }
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="sl-mono text-[10px] sl-muted w-6 shrink-0">
+                          {isCurrentTrack && isPlaying ? "▶" : String(tr.track_num || i + 1).padStart(2, "0")}
+                        </span>
+                        <span className="truncate font-medium">{tr.title}</span>
+                      </span>
+                      <span className="sl-mono text-[10px] sl-muted shrink-0">
+                        {fmtDur(tr.duration_s)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Clean Full-Album Table List View */
+        <div className="sl-panel overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="border-b sl-divider sl-mono text-[10px] uppercase sl-muted text-left">
+                <th className="py-2.5 pl-4 pr-2">Album</th>
+                <th className="py-2.5 px-2">Year</th>
+                <th className="py-2.5 px-2">Format</th>
+                <th className="py-2.5 px-2">Tracks</th>
+                <th className="py-2.5 px-2">Size</th>
+                <th className="py-2.5 px-2">12y Plays</th>
+                <th className="py-2.5 pr-4 pl-2 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {albums.map((alb, idx) => {
+                const isThis = playingVaultId === alb.vault_album_id;
+                const isExpanded = expandedListId === alb.vault_album_id;
+                return (
+                  <React.Fragment key={alb.vault_album_id}>
+                    <tr
+                      onClick={() => setExpandedListId(prev => (prev === alb.vault_album_id ? null : alb.vault_album_id))}
+                      className="border-b sl-divider last:border-0 hover:bg-[var(--sl-surface-2)] transition cursor-pointer"
+                    >
+                      <td className="py-2 pl-4 pr-2">
+                        <div className="flex items-center gap-2.5">
+                          <span className="sl-muted shrink-0">
+                            {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                          </span>
+                          {alb.cover_url ? (
+                            <img src={alb.cover_url} alt="" className="w-9 h-9 sl-sleeve object-cover border sl-divider shrink-0" />
+                          ) : (
+                            <div className="w-9 h-9 sl-sleeve flex items-center justify-center sl-panel-sub shrink-0">
+                              <Disc3 className="w-4 h-4 sl-muted" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate max-w-[280px]">{alb.album}</div>
+                            <div className="text-[11px] sl-muted truncate max-w-[280px]">{alb.artist}</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-2 px-2 sl-mono sl-muted">{alb.year || "—"}</td>
+                      <td className="py-2 px-2">
+                        <span
+                          className="sl-mono text-[10px] px-1.5 py-0.5 rounded"
+                          style={
+                            alb.is_lossless
+                              ? { background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)" }
+                              : { background: "var(--sl-surface-2)", color: "var(--sl-muted)" }
+                          }
+                        >
+                          {alb.format_badge}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 sl-mono sl-muted">
+                        {alb.track_count} · {fmtAlbumDur(alb.total_duration_s)}
+                      </td>
+                      <td className="py-2 px-2 sl-mono sl-muted">{fmtSize(alb.total_bytes)}</td>
+                      <td className="py-2 px-2 sl-mono">
+                        {alb.plays > 0 ? <span style={{ color: "var(--sl-accent)" }}>{alb.plays}</span> : <span className="sl-muted">—</span>}
+                      </td>
+                      <td className="py-2 pr-4 pl-2 text-right" onClick={e => e.stopPropagation()}>
+                        <div className="inline-flex items-center gap-1.5">
+                          {alb.extras?.length > 0 && (
+                            <button
+                              onClick={() => openBooklets(alb)}
+                              className="sl-btn-ghost px-2 py-1 text-[11px]"
+                              title="Open artwork & PDF booklets"
+                            >
+                              <BookOpen className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => {
+                              setActiveIdx(idx);
+                              setExpandedListId(alb.vault_album_id);
+                              onPlayVault?.(alb, 0);
+                            }}
+                            className="sl-btn-accent px-2.5 py-1 text-[11px] inline-flex items-center gap-1"
+                          >
+                            {isThis && isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                            {isThis && isPlaying ? "Pause" : "Play"}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                    {isExpanded && (
+                      <tr className="border-b sl-divider" style={{ background: "var(--sl-rail)" }}>
+                        <td colSpan={7} className="px-6 py-3">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
+                            {(alb.tracks || []).map((tr, ti) => {
+                              const isCurrent = isThis && nowPlaying?.idx === ti;
+                              return (
+                                <button
+                                  key={tr.id}
+                                  onClick={() => onPlayVault?.(alb, ti)}
+                                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
+                                  style={
+                                    isCurrent
+                                      ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
+                                      : { border: "1px solid transparent" }
+                                  }
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <span className="sl-mono text-[10px] sl-muted w-6 shrink-0">
+                                      {isCurrent && isPlaying ? "▶" : String(tr.track_num || ti + 1).padStart(2, "0")}
+                                    </span>
+                                    <span className="truncate font-medium">{tr.title}</span>
+                                  </span>
+                                  <span className="sl-mono text-[10px] sl-muted shrink-0">{fmtDur(tr.duration_s)}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Booklet / Liner Notes / Jacket Scans Modal */}
+      {bookletAlbum && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "rgba(10,8,6,0.82)", backdropFilter: "blur(6px)" }}
+          onClick={() => setBookletAlbum(null)}
+        >
+          <div
+            className="sl-panel w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b sl-divider flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="sl-display text-sm font-semibold truncate">
+                  {bookletAlbum.artist} — {bookletAlbum.album}
+                </div>
+                <div className="sl-mono text-[10px] sl-muted">
+                  Artwork, Jacket Scans & Liner Notes ({bookletAlbum.extras?.length || 0} files)
+                </div>
+              </div>
+              <button onClick={() => setBookletAlbum(null)} className="sl-btn-ghost p-1.5">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Extra File Tabs */}
+            <div className="px-4 py-2 border-b sl-divider flex flex-wrap items-center gap-1.5 bg-[var(--sl-rail)]">
+              {(bookletAlbum.extras || []).map((ex, i) => (
+                <button
+                  key={ex.idx}
+                  onClick={() => setActiveExtraIdx(i)}
+                  className="px-2.5 py-1 rounded text-[11px] truncate max-w-[260px] transition"
+                  style={
+                    i === activeExtraIdx
+                      ? { background: "var(--sl-accent)", color: "var(--sl-accent-fg)", fontWeight: 600 }
+                      : { background: "var(--sl-surface-2)", color: "var(--sl-text-soft)" }
+                  }
+                  title={ex.name}
+                >
+                  {ex.kind === "pdf" ? "PDF · " : ""}
+                  {ex.name}
+                </button>
+              ))}
+            </div>
+
+            {/* Viewer Stage */}
+            <div className="flex-1 overflow-auto p-4 flex flex-col items-center justify-center bg-[#0d0b09]">
+              {(() => {
+                const ex = (bookletAlbum.extras || [])[activeExtraIdx];
+                if (!ex) return null;
+                if (ex.kind === "image") {
+                  return (
+                    <img
+                      src={ex.url}
+                      alt={ex.name}
+                      className="max-h-[66vh] max-w-full object-contain rounded shadow-2xl border sl-divider"
+                    />
+                  );
+                }
+                if (ex.kind === "pdf") {
+                  return (
+                    <iframe
+                      src={ex.url}
+                      title={ex.name}
+                      className="w-full h-[66vh] rounded border sl-divider bg-white"
+                    />
+                  );
+                }
+                return (
+                  <iframe
+                    src={ex.url}
+                    title={ex.name}
+                    className="w-full h-[60vh] rounded border sl-divider bg-[#181512]"
+                  />
+                );
+              })()}
+            </div>
+
+            {(bookletAlbum.extras || [])[activeExtraIdx] && (
+              <div className="px-4 py-2 border-t sl-divider flex items-center justify-between text-xs bg-[var(--sl-rail)]">
+                <span className="sl-mono text-[10px] sl-muted truncate">
+                  {(bookletAlbum.extras || [])[activeExtraIdx].name}
+                </span>
+                <a
+                  href={(bookletAlbum.extras || [])[activeExtraIdx].url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="sl-btn-ghost px-2.5 py-1 text-[11px] flex items-center gap-1"
+                >
+                  Open Full File <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

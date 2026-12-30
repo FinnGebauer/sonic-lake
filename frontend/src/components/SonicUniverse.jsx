@@ -182,6 +182,7 @@ export default function SonicUniverse({
   const visible = useMemo(
     () =>
       points.filter(p => {
+        if (filter === "owned" && !p.owned_vault && p.key !== selected?.key) return false;
         if (filter === "fav" && !p.is_fav && p.key !== selected?.key) return false;
         if (filter === "unheard" && !p.unheard && p.key !== selected?.key) return false;
         if (filter === "live" && !p.seen_live && p.key !== selected?.key) return false;
@@ -504,18 +505,18 @@ export default function SonicUniverse({
           ctx.fill();
         }
 
-        if (p.seen_live || isSel || isHov || isConn) {
+        if (p.owned_vault || p.seen_live || isSel || isHov || isConn) {
           ctx.beginPath();
-          ctx.arc(x, y, r + 0.8, 0, Math.PI * 2);
-          ctx.strokeStyle = isSel || isHov ? "#ffffff" : p.seen_live ? "#f472b6" : "#c7d2fe";
-          ctx.lineWidth = isSel || isHov ? 1.6 : 1.1;
-          ctx.globalAlpha = dim ? 0.25 : 0.85;
+          ctx.arc(x, y, r + (p.owned_vault ? 1.8 : 0.8), 0, Math.PI * 2);
+          ctx.strokeStyle = isSel || isHov ? "#ffffff" : p.owned_vault ? "#fbbf24" : p.seen_live ? "#f472b6" : "#c7d2fe";
+          ctx.lineWidth = isSel || isHov ? 1.6 : p.owned_vault ? 1.5 : 1.1;
+          ctx.globalAlpha = dim ? 0.25 : 0.92;
           ctx.stroke();
         }
       }
 
-      if (zoom >= 2.8 && (isSel || isHov || isConn || p.is_fav || p.unheard)) {
-        deepLabels.push({ x, y, text: p.artist, priority: isSel ? 3 : isConn ? 2 : 1, unheard: p.unheard });
+      if ((filter === "owned" && p.owned_vault) || (zoom >= 2.8 && (isSel || isHov || isConn || p.is_fav || p.unheard || p.owned_vault))) {
+        deepLabels.push({ x, y, text: p.artist, priority: isSel ? 3 : p.owned_vault ? 2.5 : isConn ? 2 : 1, unheard: p.unheard });
       }
     });
 
@@ -633,6 +634,7 @@ export default function SonicUniverse({
           <div className="sl-pill-bar flex flex-wrap items-center p-0.5">
             {[
               ["all", "All"],
+              ["owned", "Owned"],
               ["fav", "Favs"],
               ["unheard", "Unheard"],
               ["live", "Live"],
@@ -646,7 +648,7 @@ export default function SonicUniverse({
                 className="px-2.5 py-1 rounded text-[11px] font-medium transition"
                 style={
                   filter === k
-                    ? k === "evergreen"
+                    ? k === "evergreen" || k === "owned"
                       ? { background: "var(--sl-accent-2)", color: "#14110F" }
                       : k === "grower"
                         ? { background: "var(--sl-good)", color: "var(--sl-good-fg)" }
@@ -748,6 +750,7 @@ export default function SonicUniverse({
                 </div>
                 <div className="text-slate-400 font-mono text-[11px] truncate">
                   {hover.year || ""} · {hover.unheard ? "UNHEARD PULSAR" : `${hover.plays} plays`}
+                  {hover.owned_vault ? ` · OWNED (${hover.vault_format || "Vault"})` : ""}
                   {hover.seen_live ? " · Seen Live" : ""}
                 </div>
               </div>
@@ -774,14 +777,24 @@ export default function SonicUniverse({
                   <div className="w-16 h-16 sl-sleeve border sl-divider shrink-0" style={{ background: "var(--sl-surface-2)" }} />
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="text-[11px] sl-mono" style={{ color: "var(--sl-accent)" }}>
-                    {selected.unheard
-                      ? "UNHEARD PULSAR (0 PLAYS)"
-                      : selected.archetype && selected.archetype !== "Unheard"
-                        ? `${selected.archetype.toUpperCase()} · ${selected.plays}P`
-                        : selected.is_fav
-                          ? "GIANT STAR · FAVORITE"
-                          : "HEARD"}
+                  <div className="text-[11px] sl-mono flex items-center gap-1.5 flex-wrap" style={{ color: "var(--sl-accent)" }}>
+                    <span>
+                      {selected.unheard
+                        ? "UNHEARD PULSAR (0 PLAYS)"
+                        : selected.archetype && selected.archetype !== "Unheard"
+                          ? `${selected.archetype.toUpperCase()} · ${selected.plays}P`
+                          : selected.is_fav
+                            ? "GIANT STAR · FAVORITE"
+                            : "HEARD"}
+                    </span>
+                    {selected.owned_vault && (
+                      <span
+                        className="px-1.5 py-0 rounded text-[10px]"
+                        style={{ background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)", border: "1px solid var(--sl-accent-2-border)" }}
+                      >
+                        OWNED · {selected.vault_format || "VAULT"}
+                      </span>
+                    )}
                   </div>
                   <div className="sl-display text-sm font-semibold truncate">{selected.artist}</div>
                   <div className="text-xs sl-text-soft truncate">
@@ -789,7 +802,7 @@ export default function SonicUniverse({
                   </div>
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     <button onClick={() => onPlay?.(selected)} className="sl-btn-accent flex items-center gap-1 text-[11px] px-2 py-0.5">
-                      <Play className="w-3 h-3" /> Preview
+                      <Play className="w-3 h-3" /> {selected.owned_vault ? "Play Vault" : "Preview"}
                     </button>
                     {needToListenPlaylist && (
                       <button

@@ -6,7 +6,7 @@ import numpy as np
 from fastapi import APIRouter, Query
 
 import state_store
-from deps import ROOT, get_con, get_towers, get_triage_map
+from deps import ROOT, get_con, get_towers, get_triage_map, get_vault_meta
 
 router = APIRouter()
 
@@ -17,6 +17,7 @@ def api_universe() -> dict:
     con = get_con()
     towers = get_towers()
     triage = get_triage_map()
+    vault = get_vault_meta()
 
     rows = con.execute(
         """
@@ -53,6 +54,7 @@ def api_universe() -> dict:
         cinfo = towers["clap"].get(k)
         if not cinfo:
             continue
+        v_alb = vault["albums_by_key"].get(k)
         points.append({
             "key": k,
             "artist": r[1],
@@ -67,12 +69,16 @@ def api_universe() -> dict:
             "label": r[10],
             "genres": r[11],
             "popularity": r[12],
-            "cover_url": r[13],
+            "cover_url": f"/api/vault/art/{v_alb['vault_album_id']}" if (v_alb and (v_alb.get("cover_rel") or v_alb.get("has_embedded_art"))) else r[13],
             "deezer_album_id": r[14],
             "archetype": r[15],
             "umap_x": round(cinfo["umap_x"], 3),
             "umap_y": round(cinfo["umap_y"], 3),
             "triage_status": triage.get(k),
+            "owned_vault": v_alb is not None,
+            "vault_album_id": v_alb["vault_album_id"] if v_alb else None,
+            "vault_format": v_alb["format_badge"] if v_alb else None,
+            "vault_lossless": bool(v_alb.get("is_lossless")) if v_alb else False,
         })
     return {"count": len(points), "points": points}
 

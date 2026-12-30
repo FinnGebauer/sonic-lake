@@ -10,6 +10,9 @@ import {
   Disc3,
   Search,
   Star,
+  HardDrive,
+  ExternalLink,
+  ArrowUpCircle,
 } from "lucide-react";
 import SonicUniverse from "./SonicUniverse.jsx";
 import { hiResCover } from "../utils/coverUrl.js";
@@ -254,6 +257,8 @@ export default function ObservatoryView({
   const [lens, setLens] = useState(initialLens || "starfield");
   const [obs, setObs] = useState(null);
   const [loadingObs, setLoadingObs] = useState(false);
+  const [audit, setAudit] = useState(null);
+  const [loadingAudit, setLoadingAudit] = useState(false);
 
   // Archetypes Lens state
   const [activeArch, setActiveArch] = useState("Evergreen Classic");
@@ -296,6 +301,17 @@ export default function ObservatoryView({
         .finally(() => setLoadingObs(false));
     }
   }, [lens, obs, loadingObs]);
+
+  useEffect(() => {
+    if (lens === "ownership" && !audit && !loadingAudit) {
+      setLoadingAudit(true);
+      fetch("/api/vault/audit")
+        .then(r => r.json())
+        .then(d => setAudit(d))
+        .catch(() => {})
+        .finally(() => setLoadingAudit(false));
+    }
+  }, [lens, audit, loadingAudit]);
 
   const filteredArchList = useMemo(() => {
     const q = archSearch.trim().toLowerCase();
@@ -358,6 +374,7 @@ export default function ObservatoryView({
             ["starfield", "Starfield", Compass],
             ["archetypes", "Archetypes", Sparkles],
             ["timeline", "12-Year Timeline", BarChart3],
+            ["ownership", "Ownership Audit", HardDrive],
           ].map(([id, label, Icon]) => {
             const active = lens === id;
             return (
@@ -796,6 +813,205 @@ export default function ObservatoryView({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          </div>
+        )
+      )}
+
+      {/* LENS 4: OWNERSHIP AUDIT ("IF I QUIT SPOTIFY TOMORROW") */}
+      {lens === "ownership" && (
+        !audit ? (
+          <div className="sl-panel py-20 text-center text-xs sl-muted">Auditing your local Vault against 12 years of listening...</div>
+        ) : (
+          <div className="space-y-4">
+            {/* 4 Ownership Coverage Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              {[
+                {
+                  title: "Owned Vault",
+                  big: `${audit.scores.vault_albums}`,
+                  sub: `${audit.scores.vault_lossless} lossless FLAC (${audit.scores.vault_lossless_pct}%)`,
+                  pct: audit.scores.vault_lossless_pct,
+                  color: "var(--sl-accent-2)",
+                },
+                {
+                  title: "Evergreen Classics",
+                  big: `${audit.scores.evergreen_owned} / ${audit.scores.evergreen_total}`,
+                  sub: `${audit.scores.evergreen_pct}% owned on disk`,
+                  pct: audit.scores.evergreen_pct,
+                  color: "var(--sl-good)",
+                },
+                {
+                  title: "All-Time Top 100",
+                  big: `${audit.scores.top100_owned} / ${audit.scores.top100_total}`,
+                  sub: `${audit.scores.top100_owned}% of your top 100 spins`,
+                  pct: audit.scores.top100_owned,
+                  color: "var(--sl-accent)",
+                },
+                {
+                  title: "MusicDB Favorites",
+                  big: `${audit.scores.fav_owned} / ${audit.scores.fav_total}`,
+                  sub: `${audit.scores.fav_pct}% favs · ${audit.scores.musicdb_owned}/${audit.scores.musicdb_total} total MDB`,
+                  pct: audit.scores.fav_pct,
+                  color: "var(--sl-info)",
+                },
+              ].map(card => (
+                <div key={card.title} className="sl-panel p-3.5 space-y-1.5">
+                  <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted">{card.title}</div>
+                  <div className="sl-mono text-2xl font-bold" style={{ color: card.color }}>
+                    {card.big}
+                  </div>
+                  <div className="w-full h-1.5 rounded overflow-hidden" style={{ background: "var(--sl-rail)" }}>
+                    <div className="h-full rounded" style={{ width: `${Math.min(100, Math.max(2, card.pct || 0))}%`, background: card.color }} />
+                  </div>
+                  <div className="text-[11px] sl-muted">{card.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              {/* Left: Rip CD / Buy Next Radar */}
+              <div className="lg:col-span-7 sl-panel p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="sl-display text-base font-semibold">Rip CD or Buy Next</h3>
+                    <p className="text-[11px] sl-muted">
+                      Your highest-signal unowned Evergreens & MusicDB favorites — prioritize ripping these CDs or grabbing FLACs on Bandcamp Friday.
+                    </p>
+                  </div>
+                </div>
+                <div className="divide-y sl-divider max-h-[520px] overflow-y-auto pr-1">
+                  {(audit.buy_or_rip_next || []).map((item, idx) => {
+                    const bcSearch = item.bandcamp_url || `https://bandcamp.com/search?q=${encodeURIComponent(`${item.artist} ${item.album}`)}`;
+                    const discogsSearch = `https://www.discogs.com/search/?q=${encodeURIComponent(`${item.artist} ${item.album}`)}&type=release`;
+                    return (
+                      <div key={item.canonical_album_key} className="py-2 flex items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="sl-mono text-[10px] sl-muted w-5 shrink-0">{idx + 1}.</span>
+                          {item.cover_url ? (
+                            <img src={hiResCover(item.cover_url)} alt="" className="w-9 h-9 sl-sleeve object-cover border sl-divider shrink-0" />
+                          ) : (
+                            <div className="w-9 h-9 sl-sleeve sl-panel-sub shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate flex items-center gap-1.5">
+                              <span className="truncate">{item.artist} — {item.album}</span>
+                              {item.in_bandcamp_collection && (
+                                <span
+                                  className="sl-mono text-[9px] px-1.5 py-0 rounded shrink-0"
+                                  style={{ background: "var(--sl-good-soft)", color: "var(--sl-good)" }}
+                                >
+                                  Owned on BC!
+                                </span>
+                              )}
+                            </div>
+                            <div className="sl-mono text-[10px] sl-muted truncate">
+                              {item.plays} plays{item.year ? ` · ${item.year}` : ""}{item.archetype ? ` · ${item.archetype}` : ""}
+                              {item.is_fav ? " · ★ Fav" : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <a
+                            href={bcSearch}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="sl-btn-ghost sl-mono text-[10px] px-2 py-1 flex items-center gap-1"
+                            title={item.bandcamp_url ? "Open on Bandcamp" : "Search on Bandcamp"}
+                          >
+                            BC <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                          <a
+                            href={discogsSearch}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="sl-btn-ghost sl-mono text-[10px] px-2 py-1"
+                            title="Search CD/Vinyl on Discogs"
+                          >
+                            Discogs
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Right: Bandcamp Not Downloaded + MP3s Awaiting FLAC Upgrade */}
+              <div className="lg:col-span-5 space-y-4">
+                {audit.bandcamp_missing_high_signal?.length > 0 && (
+                  <div className="sl-panel p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="sl-display text-sm font-semibold" style={{ color: "var(--sl-good)" }}>
+                        Already Paid on Bandcamp (Not in Vault)
+                      </h3>
+                      <span className="sl-mono text-[10px] sl-muted">{audit.bandcamp_missing_high_signal.length}</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {audit.bandcamp_missing_high_signal.map(item => (
+                        <div key={item.canonical_album_key} className="flex items-center justify-between gap-2 text-xs py-1 border-b sl-divider last:border-0">
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{item.artist} — {item.album}</div>
+                            <div className="sl-mono text-[10px] sl-muted">{item.plays} plays{item.is_fav ? " · ★ Fav" : ""}</div>
+                          </div>
+                          {item.bandcamp_url && (
+                            <a
+                              href={item.bandcamp_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="sl-btn-good text-[10px] px-2 py-0.5 shrink-0"
+                            >
+                              Download FLAC
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    {audit.bandcamp_quiet_nyp_count > 0 && (
+                      <div className="text-[10px] sl-muted sl-mono pt-1">
+                        ({audit.bandcamp_quiet_nyp_count} unplayed / NYP Bandcamp items quietly filtered out)
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="sl-panel p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="sl-display text-sm font-semibold flex items-center gap-1.5">
+                      <ArrowUpCircle className="w-4 h-4" style={{ color: "var(--sl-accent-2)" }} />
+                      MP3s Awaiting FLAC / CD Upgrade
+                    </h3>
+                    <span className="sl-mono text-[10px] sl-muted">{audit.mp3_upgrades?.length || 0}</span>
+                  </div>
+                  <div className="divide-y sl-divider max-h-[380px] overflow-y-auto pr-1">
+                    {(audit.mp3_upgrades || []).map(item => (
+                      <div key={item.vault_album_id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {item.cover_url ? (
+                            <img src={item.cover_url} alt="" className="w-8 h-8 sl-sleeve object-cover border sl-divider shrink-0" />
+                          ) : (
+                            <div className="w-8 h-8 sl-sleeve sl-panel-sub shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{item.artist} — {item.album}</div>
+                            <div className="sl-mono text-[10px] sl-muted">
+                              {item.format_badge}{item.plays > 0 ? ` · ${item.plays} plays` : ""}{item.is_fav ? " · ★ Fav" : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <a
+                          href={item.bandcamp_url || `https://bandcamp.com/search?q=${encodeURIComponent(`${item.artist} ${item.album}`)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="sl-btn-ghost sl-mono text-[10px] px-2 py-0.5 shrink-0"
+                        >
+                          BC
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
           </div>

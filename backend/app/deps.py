@@ -24,6 +24,7 @@ USER_AGENT = "SonicLake/3.0 (https://github.com/FinnGebauer/sonic-lake)"
 _TOWERS: dict | None = None
 _TOWERS_MTIME: tuple[float, ...] | None = None
 _BC_META_CACHE: tuple[tuple[float, float], dict] | None = None
+_VAULT_META_CACHE: tuple[tuple[float, float], dict] | None = None
 
 
 def get_con() -> duckdb.DuckDBPyConnection:
@@ -89,6 +90,61 @@ def get_bandcamp_meta() -> dict:
 
     meta = {"owned_keys": owned_keys, "wishlist_map": wishlist_map, "url_map": url_map}
     _BC_META_CACHE = (sig, meta)
+    return meta
+
+
+def get_vault_meta() -> dict:
+    """Load locally owned Vault albums & tracks from Bronze Parquet with mtime hot-reload."""
+    global _VAULT_META_CACHE
+    alb_pq = ROOT / "data" / "bronze" / "raw_local_library_albums.parquet"
+    trk_pq = ROOT / "data" / "bronze" / "raw_local_library_tracks.parquet"
+    sig = (
+        alb_pq.stat().st_mtime if alb_pq.exists() else 0.0,
+        trk_pq.stat().st_mtime if trk_pq.exists() else 0.0,
+    )
+    if _VAULT_META_CACHE and _VAULT_META_CACHE[0] == sig:
+        return _VAULT_META_CACHE[1]
+
+    albums_by_id: dict[str, dict] = {}
+    albums_by_key: dict[str, dict] = {}
+    tracks_by_album: dict[str, list[dict]] = {}
+    tracks_by_id: dict[str, dict] = {}
+
+    if alb_pq.exists():
+        con = duckdb.connect()
+        try:
+            cols = [c[0] for c in con.execute(f"describe select * from read_parquet('{alb_pq}')").fetchall()]
+            for row in con.execute(f"select * from read_parquet('{alb_pq}')").fetchall():
+                item = dict(zip(cols, row))
+                vid = item["vault_album_id"]
+                ck = item["canonical_album_key"]
+                albums_by_id[vid] = item
+                if ck:
+                    # Prefer lossless entry if duplicate keys ever exist
+                    prev = albums_by_key.get(ck)
+                    if prev is None or (item.get("is_lossless") and not prev.get("is_lossless")):
+                        albums_by_key[ck] = item
+            if trk_pq.exists():
+                tcols = [c[0] for c in con.execute(f"describe select * from read_parquet('{trk_pq}')").fetchall()]
+                for row in con.execute(
+                    f"select * from read_parquet('{trk_pq}') order by vault_album_id, disc_num, track_num"
+                ).fetchall():
+                    tr = dict(zip(tcols, row))
+                    tracks_by_id[tr["track_id"]] = tr
+                    tracks_by_album.setdefault(tr["vault_album_id"], []).append(tr)
+        except Exception:
+            pass
+        finally:
+            con.close()
+
+    meta = {
+        "owned_keys": set(albums_by_key.keys()),
+        "albums_by_id": albums_by_id,
+        "albums_by_key": albums_by_key,
+        "tracks_by_album": tracks_by_album,
+        "tracks_by_id": tracks_by_id,
+    }
+    _VAULT_META_CACHE = (sig, meta)
     return meta
 
 

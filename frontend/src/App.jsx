@@ -5,19 +5,33 @@ import {
   Ticket,
   Play,
   Pause,
+  SkipBack,
+  SkipForward,
   Volume2,
   Search,
   Power,
   RefreshCw,
   FolderPlus,
   BarChart3,
+  HardDrive,
+  ListMusic,
+  X,
 } from "lucide-react";
 import CrateDigger from "./components/CrateDigger.jsx";
 import ObservatoryView from "./components/ObservatoryView.jsx";
 import ConcertsView from "./components/ConcertsView.jsx";
 import PlaylistView from "./components/PlaylistView.jsx";
+import VaultView from "./components/VaultView.jsx";
 import SpotlightModal from "./components/SpotlightModal.jsx";
 import { hiResCover } from "./utils/coverUrl.js";
+
+function fmtPlayerTime(sec) {
+  if (!sec || !Number.isFinite(sec)) return "0:00";
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
 
 export default function App() {
   const [tab, setTab] = useState("discover"); // 'discover' | 'observatory' | 'concerts' | 'playlist'
@@ -32,10 +46,16 @@ export default function App() {
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [playlistsData, setPlaylistsData] = useState(null);
 
-  // Global 30s Audio Preview Player
+  // Global Audio Player (30s Deezer previews + full-album lossless Vault playback)
   const audioRef = useRef(null);
+  const preloadRef = useRef(null);
+  const scrobbleRef = useRef({ trackId: null, startedAt: 0, scrobbled: false });
   const [nowPlaying, setNowPlaying] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [curTime, setCurTime] = useState(0);
+  const [durTime, setDurTime] = useState(0);
+  const [scrobbledTrackId, setScrobbledTrackId] = useState(null);
+  const [tracklistOpen, setTracklistOpen] = useState(false);
 
   async function refreshPlaylists(force = false) {
     try {
@@ -66,6 +86,35 @@ export default function App() {
     refreshPlaylists(false);
   }, []);
 
+  // macOS Media Keys / Control Center / AirPods support via Media Session API
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || !nowPlaying) return;
+    const tr = nowPlaying.tracks?.[nowPlaying.idx];
+    const artUrl = nowPlaying.cover
+      ? nowPlaying.cover.startsWith("http")
+        ? hiResCover(nowPlaying.cover)
+        : `${window.location.origin}${nowPlaying.cover}`
+      : "";
+    try {
+      navigator.mediaSession.metadata = new window.MediaMetadata({
+        title: tr?.title || nowPlaying.album,
+        artist: nowPlaying.artist || "",
+        album: nowPlaying.album || "",
+        artwork: artUrl ? [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }] : [],
+      });
+      navigator.mediaSession.setActionHandler("play", () => audioRef.current?.play().catch(() => {}));
+      navigator.mediaSession.setActionHandler("pause", () => audioRef.current?.pause());
+      navigator.mediaSession.setActionHandler(
+        "previoustrack",
+        nowPlaying.idx > 0 ? () => switchTrack(nowPlaying.idx - 1) : null
+      );
+      navigator.mediaSession.setActionHandler(
+        "nexttrack",
+        nowPlaying.idx + 1 < (nowPlaying.tracks?.length || 0) ? () => switchTrack(nowPlaying.idx + 1) : null
+      );
+    } catch (_) {}
+  }, [nowPlaying]);
+
   // Spacebar toggles preview play/pause; ⌘K / Ctrl+K opens Spotlight
   useEffect(() => {
     function onKey(e) {
@@ -90,10 +139,88 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [nowPlaying, spotlightOpen]);
 
+  function fireVaultPlayingNow(track) {
+    if (!track?.id) return;
+    scrobbleRef.current = {
+      trackId: track.id,
+      startedAt: Math.floor(Date.now() / 1000),
+      scrobbled: false,
+    };
+    setScrobbledTrackId(null);
+    fetch("/api/vault/scrobble", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ track_id: track.id, mode: "playing_now" }),
+    }).catch(() => {});
+  }
+
+  function preloadNextVaultTrack(tracks, idx) {
+    const next = tracks?.[idx + 1];
+    if (preloadRef.current) {
+      preloadRef.current.src = next?.stream_url || "";
+      if (next?.stream_url) preloadRef.current.load();
+    }
+  }
+
+  function playVaultAlbum(alb, trackIdx = 0) {
+    if (!alb?.tracks?.length) return false;
+    const safeIdx = Math.max(0, Math.min(trackIdx, alb.tracks.length - 1));
+    if (
+      nowPlaying?.source === "vault" &&
+      nowPlaying.vault_album_id === alb.vault_album_id &&
+      nowPlaying.idx === safeIdx &&
+      audioRef.current
+    ) {
+      if (audioRef.current.paused) audioRef.current.play().catch(() => {});
+      else audioRef.current.pause();
+      return true;
+    }
+    const tr = alb.tracks[safeIdx];
+    const nextState = {
+      source: "vault",
+      vault_album_id: alb.vault_album_id,
+      key: alb.canonical_album_key,
+      artist: alb.artist,
+      album: alb.album,
+      cover: alb.cover_url,
+      format_badge: alb.format_badge,
+      is_lossless: alb.is_lossless,
+      tracks: alb.tracks,
+      idx: safeIdx,
+    };
+    setNowPlaying(nextState);
+    setCurTime(0);
+    setDurTime(tr.duration_s || 0);
+    fireVaultPlayingNow(tr);
+    preloadNextVaultTrack(alb.tracks, safeIdx);
+    setTimeout(() => {
+      if (audioRef.current) {
+        audioRef.current.src = tr.stream_url;
+        audioRef.current.play().catch(() => {});
+      }
+    }, 15);
+    return true;
+  }
+
+  async function playVaultById(vaultAlbumId) {
+    try {
+      const r = await fetch("/api/vault/albums");
+      if (!r.ok) return false;
+      const d = await r.json();
+      const alb = (d.albums || []).find(a => a.vault_album_id === vaultAlbumId);
+      if (alb) return playVaultAlbum(alb, 0);
+    } catch (_) {}
+    return false;
+  }
+
   async function playAlbum(item, trackIdx = 0) {
     try {
+      if (item.owned_vault && item.vault_album_id) {
+        const ok = await playVaultById(item.vault_album_id);
+        if (ok) return true;
+      }
       const key = item.canonical_album_key || item.key;
-      if (nowPlaying && nowPlaying.key === key && nowPlaying.tracks?.length) {
+      if (nowPlaying && nowPlaying.source !== "vault" && nowPlaying.key === key && nowPlaying.tracks?.length) {
         if (trackIdx !== nowPlaying.idx && nowPlaying.tracks[trackIdx]) {
           switchTrack(trackIdx);
         } else if (audioRef.current) {
@@ -111,6 +238,7 @@ export default function App() {
       if (!data.tracks?.length) return false;
       const safeIdx = Math.min(trackIdx, data.tracks.length - 1);
       setNowPlaying({
+        source: "preview",
         key,
         artist: item.artist,
         album: item.album,
@@ -118,6 +246,8 @@ export default function App() {
         tracks: data.tracks,
         idx: safeIdx,
       });
+      setCurTime(0);
+      setDurTime(30);
       setTimeout(() => {
         if (audioRef.current) {
           audioRef.current.src = data.tracks[safeIdx].preview;
@@ -132,10 +262,57 @@ export default function App() {
 
   function switchTrack(idx) {
     if (!nowPlaying || !nowPlaying.tracks[idx]) return;
+    const tr = nowPlaying.tracks[idx];
     setNowPlaying({ ...nowPlaying, idx });
+    setCurTime(0);
+    setDurTime(nowPlaying.source === "vault" ? tr.duration_s || 0 : 30);
+    if (nowPlaying.source === "vault") {
+      fireVaultPlayingNow(tr);
+      preloadNextVaultTrack(nowPlaying.tracks, idx);
+    }
     if (audioRef.current) {
-      audioRef.current.src = nowPlaying.tracks[idx].preview;
+      audioRef.current.src = nowPlaying.source === "vault" ? tr.stream_url : tr.preview;
       audioRef.current.play().catch(() => {});
+    }
+  }
+
+  function handleAudioTimeUpdate() {
+    const a = audioRef.current;
+    if (!a) return;
+    const t = a.currentTime || 0;
+    const d = (Number.isFinite(a.duration) && a.duration > 0 ? a.duration : durTime) || 0;
+    setCurTime(t);
+    if (Number.isFinite(a.duration) && a.duration > 0 && a.duration !== durTime) {
+      setDurTime(a.duration);
+    }
+    if (nowPlaying?.source === "vault" && !scrobbleRef.current.scrobbled && scrobbleRef.current.trackId) {
+      const threshold = d >= 30 ? Math.min(d * 0.5, 240) : Math.max(10, d * 0.8);
+      if (d >= 10 && t >= threshold) {
+        scrobbleRef.current.scrobbled = true;
+        const tid = scrobbleRef.current.trackId;
+        fetch("/api/vault/scrobble", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            track_id: tid,
+            mode: "single",
+            listened_at: scrobbleRef.current.startedAt,
+          }),
+        })
+          .then(r => r.json())
+          .then(res => {
+            if (res?.ok) setScrobbledTrackId(tid);
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  function handleAudioEnded() {
+    if (nowPlaying?.source === "vault" && nowPlaying.idx + 1 < nowPlaying.tracks.length) {
+      switchTrack(nowPlaying.idx + 1);
+    } else {
+      setIsPlaying(false);
     }
   }
 
@@ -150,6 +327,7 @@ export default function App() {
 
   const tabs = [
     { id: "discover", label: "Discover", icon: Disc3 },
+    { id: "vault", label: "Owned Vault", icon: HardDrive, badge: health?.vault_albums || null },
     { id: "observatory", label: "Observatory", icon: Compass },
     { id: "concerts", label: "Concerts", icon: Ticket, badge: concertBadge },
   ];
@@ -421,6 +599,15 @@ export default function App() {
             }}
           />
         )}
+        {tab === "vault" && (
+          <VaultView
+            onPlayVault={playVaultAlbum}
+            nowPlaying={nowPlaying}
+            isPlaying={isPlaying}
+            onJumpToGalaxy={jumpToStar}
+            onVaultChanged={refreshMeta}
+          />
+        )}
         {tab === "observatory" && (
           <ObservatoryView
             initialLens={observatoryLens}
@@ -473,65 +660,158 @@ export default function App() {
         }}
       />
 
-      {/* Context-Aware 30s Audio Preview Player */}
-      {(nowPlaying || tab === "discover" || tab === "playlist" || tab === "observatory") && (
+      {/* Context-Aware Hi-Fi Audio Bar (30s Previews + Lossless Full-Album Vault Player) */}
+      {(nowPlaying || tab === "discover" || tab === "playlist" || tab === "observatory" || tab === "vault") && (
         <footer
           className="fixed bottom-0 left-0 right-0 z-30 border-t sl-divider backdrop-blur px-5 py-2"
-          style={{ background: "color-mix(in srgb, var(--sl-rail) 94%, transparent)" }}
+          style={{ background: "color-mix(in srgb, var(--sl-rail) 95%, transparent)" }}
         >
           <div className="max-w-[1600px] mx-auto flex items-center justify-between gap-4">
             <audio
               ref={audioRef}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
-              onEnded={() => setIsPlaying(false)}
+              onTimeUpdate={handleAudioTimeUpdate}
+              onLoadedMetadata={handleAudioTimeUpdate}
+              onEnded={handleAudioEnded}
             />
+            <audio ref={preloadRef} preload="auto" style={{ display: "none" }} />
             {nowPlaying ? (
               <>
-                <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setTracklistOpen(v => !v)}
+                  className="flex items-center gap-3 min-w-0 shrink-0 max-w-[340px] text-left rounded px-1.5 py-0.5 -ml-1.5 hover:bg-[var(--sl-surface-2)] transition"
+                  title="Click to toggle full album tracklist"
+                >
                   {nowPlaying.cover && (
                     <img src={hiResCover(nowPlaying.cover)} alt="" className="w-10 h-10 sl-sleeve object-cover border sl-divider shrink-0" />
                   )}
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate">
-                      {nowPlaying.artist} — <span className="sl-display">{nowPlaying.album}</span>
+                    <div className="text-xs font-semibold truncate flex items-center gap-1.5">
+                      <span className="truncate">
+                        {nowPlaying.artist} — <span className="sl-display">{nowPlaying.album}</span>
+                      </span>
+                      {nowPlaying.source === "vault" && nowPlaying.format_badge && (
+                        <span
+                          className="sl-mono text-[9px] px-1.5 py-0 rounded shrink-0"
+                          style={
+                            nowPlaying.is_lossless
+                              ? { background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)", border: "1px solid var(--sl-accent-2-border)" }
+                              : { background: "var(--sl-surface-2)", color: "var(--sl-muted)" }
+                          }
+                        >
+                          {nowPlaying.format_badge}
+                        </span>
+                      )}
                     </div>
-                    <div className="text-[11px] sl-mono truncate" style={{ color: "var(--sl-accent)" }}>
-                      {isPlaying ? "▶ " : "❚❚ "}
-                      {nowPlaying.tracks[nowPlaying.idx]?.title}
+                    <div className="text-[11px] sl-mono truncate flex items-center gap-1.5" style={{ color: "var(--sl-accent)" }}>
+                      <span className="truncate">
+                        {isPlaying ? "▶ " : "❚❚ "}
+                        {nowPlaying.source === "vault" ? `${nowPlaying.idx + 1}/${nowPlaying.tracks.length} · ` : ""}
+                        {nowPlaying.tracks[nowPlaying.idx]?.title}
+                      </span>
+                      {nowPlaying.source === "vault" && scrobbledTrackId === nowPlaying.tracks[nowPlaying.idx]?.id && (
+                        <span className="text-[9px] px-1 rounded shrink-0" style={{ background: "var(--sl-good-soft)", color: "var(--sl-good)" }}>
+                          ✓ LB
+                        </span>
+                      )}
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => (isPlaying ? audioRef.current?.pause() : audioRef.current?.play())}
-                    className="sl-btn-accent w-8 h-8 rounded-full flex items-center justify-center shrink-0"
-                    title="Spacebar to play/pause"
-                  >
-                    {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-                  </button>
-                  <div className="hidden md:flex items-center gap-1">
-                    {nowPlaying.tracks.slice(0, 4).map((t, i) => (
+                </button>
+
+                {nowPlaying.source === "vault" ? (
+                  <div className="flex items-center gap-3 flex-1 max-w-2xl">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
-                        key={t.id}
-                        onClick={() => switchTrack(i)}
-                        className="text-[11px] px-2 py-1 rounded border max-w-[150px] truncate transition"
-                        style={
-                          i === nowPlaying.idx
-                            ? { borderColor: "var(--sl-accent-border)", background: "var(--sl-accent-soft)", color: "var(--sl-accent)" }
-                            : { borderColor: "var(--sl-border)", background: "var(--sl-surface)", color: "var(--sl-muted)" }
-                        }
+                        onClick={() => switchTrack(Math.max(0, nowPlaying.idx - 1))}
+                        disabled={nowPlaying.idx <= 0}
+                        className="sl-btn-ghost p-1.5 disabled:opacity-30"
+                        title="Previous track"
                       >
-                        {i + 1}. {t.title}
+                        <SkipBack className="w-3.5 h-3.5" />
                       </button>
-                    ))}
+                      <button
+                        onClick={() => (isPlaying ? audioRef.current?.pause() : audioRef.current?.play())}
+                        className="sl-btn-accent w-8 h-8 rounded-full flex items-center justify-center shrink-0"
+                        title="Spacebar to play/pause"
+                      >
+                        {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                      </button>
+                      <button
+                        onClick={() => switchTrack(Math.min(nowPlaying.tracks.length - 1, nowPlaying.idx + 1))}
+                        disabled={nowPlaying.idx >= nowPlaying.tracks.length - 1}
+                        className="sl-btn-ghost p-1.5 disabled:opacity-30"
+                        title="Next track"
+                      >
+                        <SkipForward className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2 flex-1 min-w-[120px]">
+                      <span className="sl-mono text-[10px] sl-muted w-9 text-right shrink-0">{fmtPlayerTime(curTime)}</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.max(1, durTime || 1)}
+                        step={0.5}
+                        value={Math.min(curTime, durTime || 1)}
+                        onChange={e => {
+                          const v = Number(e.target.value);
+                          setCurTime(v);
+                          if (audioRef.current) audioRef.current.currentTime = v;
+                        }}
+                        className="w-full h-1 cursor-pointer"
+                        style={{ accentColor: "var(--sl-accent-2)" }}
+                        aria-label="Seek track position"
+                      />
+                      <span className="sl-mono text-[10px] sl-muted w-9 shrink-0">{fmtPlayerTime(durTime)}</span>
+                    </div>
+                    <button
+                      onClick={() => setTracklistOpen(v => !v)}
+                      className="sl-btn-ghost px-2.5 py-1.5 text-[11px] flex items-center gap-1.5 shrink-0"
+                      style={tracklistOpen ? { borderColor: "var(--sl-accent-border)", color: "var(--sl-accent)" } : undefined}
+                      title="Show / hide full album tracklist"
+                    >
+                      <ListMusic className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline sl-mono">{nowPlaying.tracks.length} tracks</span>
+                    </button>
                   </div>
-                </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => (isPlaying ? audioRef.current?.pause() : audioRef.current?.play())}
+                      className="sl-btn-accent w-8 h-8 rounded-full flex items-center justify-center shrink-0"
+                      title="Spacebar to play/pause"
+                    >
+                      {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                    </button>
+                    <div className="hidden md:flex items-center gap-1">
+                      {nowPlaying.tracks.slice(0, 4).map((t, i) => (
+                        <button
+                          key={t.id}
+                          onClick={() => switchTrack(i)}
+                          className="text-[11px] px-2 py-1 rounded border max-w-[150px] truncate transition"
+                          style={
+                            i === nowPlaying.idx
+                              ? { borderColor: "var(--sl-accent-border)", background: "var(--sl-accent-soft)", color: "var(--sl-accent)" }
+                              : { borderColor: "var(--sl-border)", background: "var(--sl-surface)", color: "var(--sl-muted)" }
+                          }
+                        >
+                          {i + 1}. {t.title}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </>
             ) : (
               <div className="flex items-center gap-2 text-xs sl-muted">
                 <Volume2 className="w-4 h-4 shrink-0" style={{ color: "var(--sl-accent)" }} />
-                {tab === "discover" ? (
+                {tab === "vault" ? (
+                  <span>
+                    Lossless local playback · Click any sleeve or track to play the full album gaplessly with automatic ListenBrainz scrobbling.
+                  </span>
+                ) : tab === "discover" ? (
                   <span>
                     Flip sleeves with <kbd className="sl-mono px-1 rounded" style={{ background: "var(--sl-surface-2)" }}>←/→</kbd> or{" "}
                     <kbd className="sl-mono px-1 rounded" style={{ background: "var(--sl-surface-2)" }}>J/K</kbd> ·{" "}
@@ -539,21 +819,70 @@ export default function App() {
                     <span className="sl-mono text-[11px]">A add · H heard · X skip</span>
                   </span>
                 ) : tab === "observatory" ? (
-                  <span>Click any star, scatter dot, or yearly vinyl sleeve to audition 30-second previews.</span>
+                  <span>Click any star, scatter dot, or yearly vinyl sleeve to audition (owned Vault stars play full lossless tracks).</span>
                 ) : (
                   <span>Flip sleeves with ←/→ or click the center sleeve to audition 30-second previews.</span>
                 )}
               </div>
             )}
           </div>
+
+          {/* Floating Now-Playing Tracklist Popover (accessible from any tab) */}
+          {tracklistOpen && nowPlaying?.tracks?.length > 0 && (
+            <div
+              className="sl-panel fixed bottom-[64px] right-5 w-[360px] max-w-[calc(100vw-2.5rem)] max-h-[60vh] flex flex-col overflow-hidden shadow-2xl z-40"
+              style={{ borderColor: "var(--sl-border-strong)" }}
+            >
+              <div className="px-3.5 py-2.5 border-b sl-divider flex items-center justify-between gap-2" style={{ background: "var(--sl-rail)" }}>
+                <div className="min-w-0">
+                  <div className="sl-display text-xs font-semibold truncate">{nowPlaying.album}</div>
+                  <div className="text-[10px] sl-mono sl-muted truncate">
+                    {nowPlaying.artist} · {nowPlaying.tracks.length} tracks
+                  </div>
+                </div>
+                <button onClick={() => setTracklistOpen(false)} className="sl-btn-ghost p-1">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="overflow-y-auto p-1.5 space-y-0.5">
+                {nowPlaying.tracks.map((tr, i) => {
+                  const active = i === nowPlaying.idx;
+                  return (
+                    <button
+                      key={tr.id || i}
+                      onClick={() => switchTrack(i)}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
+                      style={
+                        active
+                          ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
+                          : { border: "1px solid transparent" }
+                      }
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="sl-mono text-[10px] sl-muted w-5 shrink-0">
+                          {active && isPlaying ? "▶" : String(tr.track_num || i + 1).padStart(2, "0")}
+                        </span>
+                        <span className="truncate font-medium">{tr.title}</span>
+                      </span>
+                      {tr.duration_s > 0 && (
+                        <span className="sl-mono text-[10px] sl-muted shrink-0">{fmtPlayerTime(tr.duration_s)}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </footer>
       )}
-      {!nowPlaying && tab !== "discover" && tab !== "playlist" && tab !== "observatory" && (
+      {!nowPlaying && tab !== "discover" && tab !== "playlist" && tab !== "observatory" && tab !== "vault" && (
         <audio
           ref={audioRef}
           onPlay={() => setIsPlaying(true)}
           onPause={() => setIsPlaying(false)}
-          onEnded={() => setIsPlaying(false)}
+          onTimeUpdate={handleAudioTimeUpdate}
+          onLoadedMetadata={handleAudioTimeUpdate}
+          onEnded={handleAudioEnded}
         />
       )}
     </div>

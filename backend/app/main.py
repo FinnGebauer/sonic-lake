@@ -19,8 +19,8 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import state_store  # noqa: E402
-from deps import DB_PATH, ROOT, get_con, get_towers  # noqa: E402
-from routers import concerts, discover, galaxy, spotify  # noqa: E402
+from deps import DB_PATH, ROOT, get_con, get_towers, get_vault_meta  # noqa: E402
+from routers import concerts, discover, galaxy, spotify, vault  # noqa: E402
 
 app = FastAPI(title="Sonic Lake API", version="3.0.0")
 app.add_middleware(
@@ -61,6 +61,7 @@ def api_health() -> dict:
         """
     ).fetchone()
     con.close()
+    vmeta = get_vault_meta()
     return {
         "status": "ok",
         "version": "3.0.0",
@@ -73,6 +74,8 @@ def api_health() -> dict:
         "clap_embedded": len(towers["clap"]),
         "ppr_artists": len(towers["ppr"]),
         "item2vec_artists": len(towers["i2v"]),
+        "vault_albums": len(vmeta["albums_by_id"]),
+        "vault_lossless": sum(1 for a in vmeta["albums_by_id"].values() if a.get("is_lossless")),
     }
 
 
@@ -91,6 +94,7 @@ app.include_router(discover.router)
 app.include_router(galaxy.router)
 app.include_router(concerts.router)
 app.include_router(spotify.router)
+app.include_router(vault.router)
 
 DIST_DIR = ROOT / "frontend" / "dist"
 if DIST_DIR.exists():

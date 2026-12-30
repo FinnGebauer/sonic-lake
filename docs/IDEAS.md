@@ -87,17 +87,26 @@ Bringing Finn's actual owned music (CD rips + Bandcamp downloads) into Sonic Lak
   - Warm-gold **`Owned`** filter & golden star rings in `Observatory → Starfield` (clicking Play on an owned star streams the full lossless record straight from the Vault).
   - New **`Observatory → Ownership Audit`** lens showing coverage scores (`Vault % Lossless`, `Evergreen Classics`, `All-Time Top 100`, `MusicDB Favorites`), **Rip CD / Buy Next** radar with Bandcamp & Discogs links, **NYP-filtered Bandcamp "Bought, Not Downloaded"** diff, and **MP3s Awaiting FLAC/CD Upgrade** list.
 
-### Phase 2 — Hi-Fi Player Architecture & Mobile Escape Hatch (Next)
-- [ ] **Player Architecture Options (Beyond Browser `<audio>`)**
-  - **Option A — Headless `mpv` Backend Engine (Desktop #1 Player):** Drive a local `mpv` IPC daemon from FastAPI for true 0ms gapless FLAC, native Album-Mode ReplayGain, CoreAudio output, tab-proof background playback (browser becomes a remote control), a macOS Menu Bar controller, and an **Up Next full-album queue**.
-  - **Option B — Navidrome (OpenSubsonic) + Native Players (Mac + Phone Spotify Replacement):** Run lightweight **Navidrome** directly over `~/Music/Vault/Library` + **Supersonic / Feishin** on Mac + **Amperfy / Arpeggi** (iOS) or **Symfonium** (Android) over **Tailscale** (zero port forwarding, Opus transcoding on cellular, offline album caching). Sonic Lake stays the brain and pushes smart rotating playlists (`Forgotten Obsessions`, `Owned Backlog`) straight into Navidrome.
-  - **Option C — Pure Local Commercial Apps:** Point **Doppler** (Mac + iOS Wi-Fi sync) or **Swinsian** (Mac-native FLAC powerhouse) at `~/Music/Vault/Library` with a 1-click "Open Album in Player" handoff from Sonic Lake.
-- [ ] **Album-Mode ReplayGain, Volume/Queue & Owned-Only Rediscovery Modes**
-  - Compute `REPLAYGAIN_ALBUM_GAIN` on import, add volume slider + Up Next full-album queue, provenance badges (`CD Rip` vs `Bandcamp FLAC` vs `Vinyl DL`), and an **Owned-Only `Forgotten Obsessions`** shelf mode.
-- [ ] **Trip / Flight Pack Exporter**
-  - Optional 1-click **"Trip / Flight Pack"** exporter (`ffmpeg` transcode to transparent Opus/AAC or FLAC for DAP/phone/SD card).
+### Phase 2 — Native macOS App, Engineering Foundation & Gapless Player (Shipped!)
+- [x] **Engineering Foundation (`config.py`, `logging_config.py`, `schemas.py`, `routers/system.py`, `tests/test_api.py`, CI)**
+  - Immutable `Settings` (`env > config.toml > defaults`), parameterized DuckDB `read_parquet(?)`, rotating logs + warning ring buffer + `/api/system/status`, 54 Pydantic v2 OpenAPI response schemas, 18 automated unit + hermetic HTTP integration tests (`206` streaming & `403` path-traversal security), and Ruff/Pytest/TypeScript/Vite CI gates.
+- [x] **Native macOS Desktop App (`src-tauri/`, Tauri v2 + Rust)**
+  - ~12 MB arm64 `~/Applications/Sonic Lake.app` with instant dark vinyl boot splash, Rust FastAPI lifecycle supervisor (`⌘Q` clean `SIGTERM`), native macOS menu bar (`Sonic Lake`, `Edit`, `View`, `Vault`, `Window`), and drag-and-drop Vault import straight into `~/Music/Vault/_inbox/`.
+- [x] **Typed Frontend, Dual-Deck Gapless Audio Player & System Health Drawer**
+  - OpenAPI-to-TypeScript codegen (`scripts/export_openapi.py` → `frontend/src/types/api.generated.ts`), dual-deck gapless `useAudioPlayer.ts` with macOS Control Center `seekto`/position state, persistent resume-on-launch & volume memory, and in-app `SystemHealthDrawer.tsx`.
 
-### Phase 3 — Full-Track Neural Audio ML & Preservation
+### Phase 2.5 — Desktop "Nice & Fancy" Polish (Next, Before Mobile)
+- [ ] **Up Next Full-Album Queue:** Queue whole owned albums behind the current record (album-only listening flow, reorder/clear in the tracklist popover).
+- [ ] **Native macOS Translucent Overlay Titlebar & Frameless Window Chrome:** Sleek macOS `titleBarStyle: "Overlay"` with traffic-light clearance and native vibrancy.
+- [ ] **In-App Vault Import Progress & Tag/Cover Fixer:** Live drop-zone overlay when dragging ZIPs/folders over the window, live import/rescan toast feedback, and 1-click cover art / metadata cleanup without leaving the app.
+- [ ] **Keyboard-First Player & Mini-Player / Menu Bar Controls:** Global/in-app shortcuts (`←/→` seek, `⇧←/⇧→` prev/next track, `M` mute, `Q` queue) + optional macOS menu bar now-playing status.
+- [ ] **Album-Mode ReplayGain & Owned-Only Rediscovery Modes:** Compute `REPLAYGAIN_ALBUM_GAIN` on import, provenance badges (`CD Rip` vs `Bandcamp FLAC` vs `Vinyl DL`), and an **Owned-Only `Forgotten Obsessions`** shelf mode.
+
+### Phase 3 — Mobile Escape Hatch (After Desktop Polish)
+- [ ] **OpenSubsonic Router (or Navidrome) + Tailscale:** Stream `~/Music/Vault/Library` losslessly (or Opus-transcoded on cellular) to native iOS players (*Amperfy* / *Arpeggi*) over Tailscale with zero port forwarding and offline album caching.
+- [ ] **Trip / Flight Pack Exporter:** 1-click `ffmpeg` transcode of selected full albums to transparent Opus/AAC or FLAC for DAP/phone/SD card.
+
+### Phase 4 — Full-Track Neural Audio ML & Preservation
 - [ ] **Full-Album Sliding-Window CLAP (M1 MPS)**
   - Run CLAP across complete local tracks (eliminating 30s Deezer preview bias) to unlock **Album Arc Fingerprints** (sonic energy ribbons under Cover Flow sleeves), **Outro → Intro seamless full-album sequencing**, and **text-to-owned-shelf vibe search** down to exact tracks/timestamps.
 - [ ] **Mastering Lab & Vault Integrity Health**

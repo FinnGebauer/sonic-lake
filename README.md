@@ -2,22 +2,24 @@
 
 > **Live Static Showcase (GitHub Pages):** https://finngebauer.github.io/sonic-lake/
 
-Local-first **Personal Music Intelligence Platform** built on Apple Silicon (M1) — an end-to-end Data Engineering & RecSys evolution of my 2022 bootcamp [SpotifyRecommender](https://github.com/FinnGebauer/SpotifyRecommender).
+Local-first **Native macOS Music Intelligence App, Owned Lossless Music Vault & Full-Album RecSys Platform** built on Apple Silicon (M1) — an end-to-end Data Engineering, ML & Desktop evolution of my 2022 bootcamp [SpotifyRecommender](https://github.com/FinnGebauer/SpotifyRecommender).
 
 ## Architecture
 
-- **Data Lakehouse (`DuckDB` + `dbt-duckdb`):** Bronze Parquet → Silver → Gold SQL models with **36 automated `dbt test` quality gates** (sliding 90-second dedup window + zero-overlap unheard album guarantee) across **188,442 clean 12-year listens** (2014–2026), **990 curated MusicDB albums**, **161 logged concerts**, **3,760 MusicBrainz/ListenBrainz scene graph edges**, and **3,709 external studio albums** combining:
-  - **Scene Graph Crawl** (`2,937` albums) + **Graph-Independent Out-of-Bubble Global Crawl** (`745` exclusive albums across 20 global genres × 4 eras, 96.5% orthogonal to the artist graph, adding `685` guaranteed unheard albums & `556` brand-new artists).
-- **Unified Normalization Contract (`pipelines/text_norm.py` ↔ `dbt/macros/normalize.sql`):** Unicode NFKD accent stripping + non-Latin script preservation + identical edition-suffix stripping verified by unit parity tests (`tests/test_core.py` in GitHub Actions CI), paired with Spotify album ID cross-matching in `mart_unheard_candidates`.
-- **4-Tower Hybrid RecSys (M1 MPS):**
-  - **Tower A (`ml/embed_clap.py`):** 3-track mean-pooled **LAION-CLAP (`laion/clap-htsat-unfused`) 512-D** neural audio embeddings across **3,344 albums** (mean-centered for album-to-album cosine, raw for zero-shot text-to-audio vibe search) + 2D cosine UMAP.
-  - **Tower B (`ml/graph_ppr.py`):** Hub-dampened **Personalized PageRank** over MusicBrainz band members, side projects, indie labels, and ListenBrainz Labs co-listening edges.
-  - **Tower C (`ml/train_item2vec.py`):** Custom PyTorch SGNS **Session Item2Vec** trained on 6,469 30-minute listening sessions (192,686 artist transitions).
+- **Native macOS Desktop App (`src-tauri/`, Tauri v2 + Rust):**
+  - ~12 MB arm64 macOS `.app` (`make install-desktop`) with instant dark vinyl boot splash, Rust FastAPI lifecycle supervisor (auto-starts `.venv` backend, polls `/api/health`, cleanly `SIGTERM`s on `⌘Q`), native macOS menu bar (`Sonic Lake`, `Edit`, `View`, `Vault`, `Window`), and drag-and-drop importing of Bandcamp ZIPs / CD rip folders straight into `~/Music/Vault/_inbox`.
+- **Owned Local Music Vault & Dual-Deck Gapless Player (`backend/app/routers/vault.py`, `frontend/src/hooks/useAudioPlayer.ts`):**
+  - Clean local-first library (`~/Music/Vault/Library`) with macOS `launchd` `WatchPaths` auto-import (`pipelines/import_vault_inbox.py`), HTTP `206 Partial Content` lossless byte-range streaming, dual-deck gapless track switching, full macOS Control Center / Media Keys + `seekto` scrubbing, persistent resume-on-launch & volume memory, inline Art/PDF Booklet viewer, direct ListenBrainz scrobbling, and an **"If I Quit Spotify Tomorrow" Ownership Audit**.
+- **Data Lakehouse (`DuckDB` + `dbt-duckdb`):** Bronze Parquet → Silver → Gold SQL models with **36 automated `dbt test` quality gates** (sliding 90-second dedup window + zero-overlap unheard album guarantee) across **188,442 clean 12-year listens** (2014–2026), **1,021 curated MusicDB albums**, **161+ logged concerts**, **3,929 MusicBrainz/ListenBrainz scene graph edges**, and **3,709+ external studio albums**.
+- **5-Tower Hybrid RecSys (M1 MPS):**
+  - **Tower A (`ml/embed_clap.py`):** 3-track mean-pooled **LAION-CLAP (`laion/clap-htsat-unfused`) 512-D** neural audio embeddings (mean-centered for album-to-album cosine, raw for zero-shot text-to-audio vibe search) + 2D cosine UMAP.
+  - **Tower B (`ml/graph_ppr.py`):** Hub-dampened **Personalized PageRank** over MusicBrainz band members, side projects, indie labels, studio producers, and ListenBrainz co-listening edges.
+  - **Tower C (`ml/train_item2vec.py`):** Custom PyTorch SGNS **Session Item2Vec** trained on 30-minute listening sessions.
   - **Tower D (`ml/ranker.py`):** Log-weighted MusicBrainz/Spotify genre & tag profile overlap.
-  - **Stage 2 (`ml/ranker.py` & `ml/eval.py`):** Validation-calibrated (`2023–2024` split) Overall, Cold-Start, and Out-of-Bubble **Reciprocal Rank Fusion** + live **Rocchio negative feedback** from dismissed records + **MMR diversity** re-ranking.
-- **Closed-Loop Workbench (`backend/` + `frontend/`):**
-  - FastAPI opens `data/sonic_lake.duckdb` strictly **read-only**, isolating durable user triage (`Queue / Heard / Dismiss / Stage`) and playlist rotation history in **`data/user_state.sqlite`** (+ auto JSON mirror `data/user_triage_backup.json`).
-  - React + Vite + Tailwind workbench featuring **Crate Digger** (with `All / Out-of-Bubble / Scene Graph` pool toggle + full-album Spotify exports), the **Sonic Universe** 3,344-star deep-space galaxy explorer (nebula clusters, parallax starfield, 3-layer constellation rays, smooth warp-to-star flight, Cosmic Time Machine comet path, Starlight Audio Ripple, fullscreen Stargaze mode), **Scene Lab**, **Touring-Only Live Wishlist**, and **Auto-Rotating Full-Album Forgotten Obsessions Spotify Playlist** (`pipelines/refresh_forgotten_playlist.py`).
+  - **Tower E (`pipelines/crawl_taste_twins.py`):** ListenBrainz similar-user Taste Twins.
+  - **Stage 2 (`ml/ranker.py` & `ml/eval.py`):** Validation-calibrated (`2023–2024` split) Overall, Cold-Start, and Out-of-Bubble **Reciprocal Rank Fusion** + outcome-weighted **Rocchio feedback** + **MMR diversity** re-ranking.
+- **Typed API, Observability & CI (`backend/` + `frontend/` + `.github/workflows/ci.yml`):**
+  - Immutable `Settings` ([config.py](backend/app/config.py)), rotating logs + warning ring buffer + in-app **System Health** drawer (`/api/system/status`), strict read-only DuckDB + durable `data/user_state.sqlite`, **54 Pydantic v2 OpenAPI 3.1 response schemas** auto-compiled to TypeScript ([export_openapi.py](scripts/export_openapi.py) → `frontend/src/types/api.generated.ts`), and **18 automated tests** (11 unit/parity + 7 hermetic FastAPI HTTP integration tests covering `206` streaming & `403` path-traversal security) gated alongside `ruff` and `tsc --noEmit` in GitHub Actions CI.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture details and [docs/IDEAS.md](docs/IDEAS.md) for the roadmap.
 
@@ -53,12 +55,14 @@ Matches the default **Crate Digger (`brand_new_artists=true`)** view — beats e
 ## Quickstart
 
 ```bash
-uv sync --extra ml --extra web
-make dbt                 # Build 13 Silver/Gold DuckDB models + run 36 dbt tests
-make test                # Run core unit & Python<->DuckDB parity tests
+uv sync --extra ml --extra web --extra dev
+make dbt                 # Build Silver/Gold DuckDB models + run 36 dbt tests
+make test                # Run all 18 unit, parity & hermetic FastAPI HTTP integration tests
+make lint                # Lint backend & tests with Ruff
+make gen-types           # Regenerate TypeScript interfaces from FastAPI OpenAPI 3.1 schema
+make build-ui            # Run tsc --noEmit + Vite production build
+make install-desktop     # Compile native macOS Tauri v2 Sonic Lake.app -> ~/Applications
 make eval                # Run dual-split temporal holdout benchmark (`--calibrate` for val tune)
 make dev-api             # Start FastAPI backend on http://127.0.0.1:8000
-make dev-ui              # Start React + Vite UI on http://127.0.0.1:5173
-make forgotten-playlist  # Smart-refresh pinned 5-full-album Forgotten Obsessions playlist
-make export-static       # Refresh zero-secret docs/index.html for GitHub Pages
+make dev-ui              # Start React + Vite dev server on http://127.0.0.1:5173
 ```

@@ -25,6 +25,7 @@ from config import get_settings  # noqa: E402
 from deps import get_con, get_towers, get_vault_meta  # noqa: E402
 from logging_config import configure_logging, get_logger  # noqa: E402
 from routers import concerts, discover, galaxy, spotify, system, vault  # noqa: E402
+from schemas import HealthResponse, ShutdownResponse  # noqa: E402
 
 logger = get_logger("main")
 
@@ -78,7 +79,7 @@ async def request_logging_and_headers(request: Request, call_next):
     return response
 
 
-@app.get("/api/health")
+@app.get("/api/health", response_model=HealthResponse)
 def api_health() -> dict:
     con = get_con()
     towers = get_towers()
@@ -112,7 +113,7 @@ def api_health() -> dict:
     }
 
 
-@app.post("/api/shutdown")
+@app.post("/api/shutdown", response_model=ShutdownResponse)
 def api_shutdown() -> dict:
     """Gracefully stop the local Sonic Lake server (used by the macOS one-click app)."""
     def _stop() -> None:

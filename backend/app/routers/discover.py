@@ -19,6 +19,15 @@ from album_filters import is_non_studio_album, is_rerelease_title
 from config import get_settings
 from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_triage_map
 from logging_config import get_logger
+from schemas import (
+    LabelRadarRefreshResponse,
+    LabelRadarResponse,
+    PreviewResponse,
+    RecommendationsResponse,
+    RediscoveryResponse,
+    TriageResponse,
+    VibeResponse,
+)
 from text_norm import norm_text
 
 router = APIRouter()
@@ -43,14 +52,14 @@ class VibeReq(BaseModel):
     top_k: int = 16
 
 
-@router.post("/api/triage")
+@router.post("/api/triage", response_model=TriageResponse)
 def api_triage(req: TriageReq) -> dict:
     """Closed-loop write-back to isolated durable SQLite store."""
     state_store.set_triage(req.canonical_album_key, req.status, req.artist, req.album)
     return {"ok": True, "canonical_album_key": req.canonical_album_key, "status": req.status}
 
 
-@router.get("/api/recommendations")
+@router.get("/api/recommendations", response_model=RecommendationsResponse)
 def api_recommendations(
     era: str = Query("all"),
     brand_new_artists: bool = Query(True),
@@ -155,7 +164,7 @@ def _resolve_deezer_album_live(artist: str, album: str) -> tuple[int | None, str
     return None, ""
 
 
-@router.get("/api/preview")
+@router.get("/api/preview", response_model=PreviewResponse)
 def api_preview(
     key: str = Query(...),
     artist: str | None = Query(None),
@@ -291,7 +300,7 @@ def _extract_vibe_concepts(prompt: str) -> list[tuple[str, list[str], bool]]:
     return concepts
 
 
-@router.post("/api/vibe")
+@router.post("/api/vibe", response_model=VibeResponse)
 def api_vibe(req: VibeReq) -> dict:
     """Hybrid Vibe Search: hub-corrected library-grounded CLAP audio prototypes + exact genre/tag matching
     + zero-shot LAION-CLAP text fallback + gentle Scene Graph prior (max 1 album/artist, studio-only)."""
@@ -466,7 +475,7 @@ def api_vibe(req: VibeReq) -> dict:
     return {"prompt": req.prompt, "concepts": [c[0] for c in term_protos], "items": out_items}
 
 
-@router.get("/api/label-radar")
+@router.get("/api/label-radar", response_model=LabelRadarResponse)
 def api_label_radar(
     unheard_only: bool = Query(True),
     known_artists_only: bool = Query(False),
@@ -583,7 +592,7 @@ def api_label_radar(
     }
 
 
-@router.post("/api/label-radar/refresh")
+@router.post("/api/label-radar/refresh", response_model=LabelRadarRefreshResponse)
 def api_label_radar_refresh(lookback_days: int = Query(180, ge=30, le=365)) -> dict:
     import crawl_label_radar
 
@@ -594,7 +603,7 @@ def api_label_radar_refresh(lookback_days: int = Query(180, ge=30, le=365)) -> d
         raise HTTPException(status_code=500, detail=f"Label radar refresh failed: {exc}") from exc
 
 
-@router.get("/api/rediscovery")
+@router.get("/api/rediscovery", response_model=RediscoveryResponse)
 def api_rediscovery() -> dict:
     """Missed studio albums by favorite artists (used by Discover -> Missed by Favs) + CLAP mood revisits."""
     con = get_con()

@@ -12,6 +12,12 @@ from pydantic import BaseModel
 import state_store
 from config import get_settings
 from deps import get_con
+from schemas import (
+    ConcertRsvpResponse,
+    CopenhagenToursRefreshResponse,
+    CopenhagenToursResponse,
+    LogAttendedResponse,
+)
 from text_norm import norm_text
 
 router = APIRouter()
@@ -40,7 +46,7 @@ class LogAttendedReq(BaseModel):
     notes: str = ""
 
 
-@router.post("/api/concerts/rsvp")
+@router.post("/api/concerts/rsvp", response_model=ConcertRsvpResponse)
 def api_concert_rsvp(req: ConcertRsvpReq) -> dict:
     state_store.set_concert_rsvp(
         show_id=req.show_id,
@@ -52,7 +58,7 @@ def api_concert_rsvp(req: ConcertRsvpReq) -> dict:
     return {"ok": True, "show_id": req.show_id, "status": req.status}
 
 
-@router.post("/api/concerts/log-attended")
+@router.post("/api/concerts/log-attended", response_model=LogAttendedResponse)
 def api_concerts_log_attended(req: LogAttendedReq) -> dict:
     anorm = norm_text(req.artist)
     state_store.log_seen_live(
@@ -67,7 +73,7 @@ def api_concerts_log_attended(req: LogAttendedReq) -> dict:
     return {"ok": True, "show_id": req.show_id, "artist": req.artist, "artist_norm": anorm}
 
 
-@router.get("/api/copenhagen-tours")
+@router.get("/api/copenhagen-tours", response_model=CopenhagenToursResponse)
 def api_copenhagen_tours(
     venue: str | None = Query(None),
     include_all: bool = Query(False),
@@ -78,7 +84,7 @@ def api_copenhagen_tours(
     gcal_pq = settings.bronze_path("raw_gcal_events.parquet")
     if not matches_pq.exists() and not events_pq.exists():
         return {
-            "matched_count": 0, "all_count": 0, "wishlist_count": 0,
+            "matched_count": 0, "total_matched": 0, "all_count": 0, "wishlist_count": 0,
             "ticket_count": 0, "interested_count": 0, "clash_days": 0,
             "venues": [], "updated_at": None, "calendar_synced_at": None,
             "past_unlogged": [], "matches": [], "all_events": [],
@@ -297,7 +303,7 @@ def api_copenhagen_tours(
     }
 
 
-@router.post("/api/copenhagen-tours/refresh")
+@router.post("/api/copenhagen-tours/refresh", response_model=CopenhagenToursRefreshResponse)
 def api_copenhagen_tours_refresh() -> dict:
     import crawl_copenhagen_tours
 

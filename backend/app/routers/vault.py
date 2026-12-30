@@ -21,6 +21,12 @@ import state_store
 from config import get_settings
 from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_vault_meta
 from logging_config import get_logger
+from schemas import (
+    VaultAuditResponse,
+    VaultLibraryResponse,
+    VaultRescanResponse,
+    VaultScrobbleResponse,
+)
 
 router = APIRouter()
 logger = get_logger("vault")
@@ -68,7 +74,7 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 256 * 1
             yield chunk
 
 
-@router.get("/api/vault/albums")
+@router.get("/api/vault/albums", response_model=VaultLibraryResponse)
 def api_vault_albums() -> dict:
     """Return all owned local Vault albums enriched with DuckDB listening stats, tracks, and booklets."""
     vault = get_vault_meta()
@@ -209,7 +215,7 @@ def api_vault_albums() -> dict:
     }
 
 
-@router.post("/api/vault/rescan")
+@router.post("/api/vault/rescan", response_model=VaultRescanResponse)
 def api_vault_rescan() -> dict:
     """Re-index configured Vault Library into Bronze Parquet on demand."""
     n_alb, n_trk = ingest_vault.ingest_vault(get_settings().vault_dir, workers=6)
@@ -328,7 +334,7 @@ def api_vault_extra(vault_album_id: str, idx: int):
     )
 
 
-@router.post("/api/vault/scrobble")
+@router.post("/api/vault/scrobble", response_model=VaultScrobbleResponse)
 def api_vault_scrobble(req: ScrobbleRequest) -> dict:
     """Submit playing_now or completed listen to ListenBrainz directly from Sonic Lake's local player."""
     token = os.getenv("LISTENBRAINZ_TOKEN", "").strip()
@@ -374,7 +380,7 @@ def api_vault_scrobble(req: ScrobbleRequest) -> dict:
         return {"ok": False, "reason": str(exc), "mode": listen_type}
 
 
-@router.get("/api/vault/audit")
+@router.get("/api/vault/audit", response_model=VaultAuditResponse)
 def api_vault_audit() -> dict:
     """'If I Quit Spotify Tomorrow' Ownership Audit: coverage scores, MP3 upgrades, Bandcamp diff, and Buy/Rip Next."""
     vault = get_vault_meta()

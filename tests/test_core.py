@@ -401,3 +401,23 @@ def test_logging_ring_buffer_and_system_status(tmp_path: Path) -> None:
         config.reset_settings()
         logging_config.clear_recent_issues()
         logging_config.configure_logging(force=True)
+
+
+def test_openapi_exports_typed_response_schemas() -> None:
+    import main
+
+    spec = main.app.openapi()
+    exported = set(spec["components"]["schemas"].keys())
+    required = {
+        "HealthResponse",
+        "SystemStatusResponse",
+        "VaultLibraryResponse",
+        "VaultAuditResponse",
+        "CopenhagenToursResponse",
+        "RecommendationsResponse",
+        "LabelRadarResponse",
+        "RediscoveryResponse",
+        "VibeResponse",
+    }
+    missing = required - exported
+    assert not missing, f"Missing OpenAPI response schemas: {sorted(missing)}"

@@ -12,6 +12,7 @@ from fastapi import APIRouter
 
 from config import get_settings
 from logging_config import get_logger, get_recent_issues
+from schemas import SystemStatusResponse
 
 router = APIRouter()
 logger = get_logger("system")
@@ -44,7 +45,7 @@ def _file_freshness(name: str, path: Path) -> dict[str, Any]:
     }
 
 
-@router.get("/api/system/status")
+@router.get("/api/system/status", response_model=SystemStatusResponse)
 def api_system_status() -> dict[str, Any]:
     """Return non-secret runtime config, data freshness, integration readiness, and recent warnings/errors."""
     settings = get_settings()

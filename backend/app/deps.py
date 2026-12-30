@@ -46,10 +46,16 @@ def get_con() -> duckdb.DuckDBPyConnection:
 def get_towers() -> dict:
     """Load ML towers with automatic mtime-based hot-reload when background pipelines refresh parquets."""
     global _TOWERS, _TOWERS_MTIME
-    paths = (ranker.CLAP_PATH, ranker.PPR_PATH, ranker.I2V_PATH, ranker.TWINS_PATH)
-    sig = tuple(p.stat().st_mtime if p.exists() else 0.0 for p in paths)
+    ml_dir = get_settings().ml_dir
+    paths = (
+        ml_dir / "tower_a_clap.parquet",
+        ml_dir / "tower_b_ppr.parquet",
+        ml_dir / "tower_c_item2vec.parquet",
+        ml_dir / "tower_e_taste_twins.parquet",
+    )
+    sig = (str(ml_dir),) + tuple(p.stat().st_mtime if p.exists() else 0.0 for p in paths)
     if _TOWERS is None or _TOWERS_MTIME != sig:
-        _TOWERS = ranker.load_towers()
+        _TOWERS = ranker.load_towers(ml_dir=ml_dir)
         _TOWERS_MTIME = sig
     return _TOWERS
 

@@ -2,17 +2,35 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "refactor/**"]
   pull_request:
     branches: [main]
 
 jobs:
-  unit-tests:
+  backend:
+    name: Backend Lint & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
-      - name: Install base dependencies + pytest
-        run: uv sync --no-dev && uv pip install pytest
-      - name: Run core normalization, state store, and ranker tests
-        run: uv run pytest tests/test_core.py -v
+      - name: Install backend, web & test dependencies
+        run: uv sync --extra web --extra dev && uv pip install numpy
+      - name: Lint backend and tests with Ruff
+        run: uv run ruff check backend/app tests/
+      - name: Run unit and FastAPI integration tests
+        run: uv run pytest tests/ -v
+
+  frontend:
+    name: Frontend Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+      - name: Build production bundle
+        run: npm --prefix frontend run build

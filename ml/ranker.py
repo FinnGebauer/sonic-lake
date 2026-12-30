@@ -69,11 +69,17 @@ OUT_OF_BUBBLE_WEIGHTS: list[tuple[str, float]] = [
 ]
 
 
-def load_towers() -> dict:
+def load_towers(ml_dir: Path | None = None) -> dict:
     """Load precomputed CLAP (raw + centered), PPR, Item2Vec, and Tower E ListenBrainz Taste Twins."""
+    base = ml_dir if ml_dir is not None else ML_DIR
+    clap_path = base / "tower_a_clap.parquet"
+    ppr_path = base / "tower_b_ppr.parquet"
+    i2v_path = base / "tower_c_item2vec.parquet"
+    twins_path = base / "tower_e_taste_twins.parquet"
+
     data: dict = {"clap": {}, "ppr": {}, "i2v": {}, "twins_album": {}, "twins_artist": {}}
-    if CLAP_PATH.exists():
-        raw_rows = pq.read_table(CLAP_PATH).to_pylist()
+    if clap_path.exists():
+        raw_rows = pq.read_table(clap_path).to_pylist()
         raw_mat = np.array([r["clap_vec"] for r in raw_rows], dtype=np.float32)
         mean_vec = raw_mat.mean(axis=0, keepdims=True)
         centered = raw_mat - mean_vec
@@ -86,18 +92,18 @@ def load_towers() -> dict:
                 "umap_x": float(r.get("umap_x") or 0.0),
                 "umap_y": float(r.get("umap_y") or 0.0),
             }
-    if PPR_PATH.exists():
-        for r in pq.read_table(PPR_PATH).to_pylist():
+    if ppr_path.exists():
+        for r in pq.read_table(ppr_path).to_pylist():
             data["ppr"][r["artist_norm"]] = {
                 "score": float(r["ppr_score"]),
                 "provenance": r.get("provenance") or "",
                 "degree": int(r.get("graph_degree") or 0),
             }
-    if I2V_PATH.exists():
-        for r in pq.read_table(I2V_PATH).to_pylist():
+    if i2v_path.exists():
+        for r in pq.read_table(i2v_path).to_pylist():
             data["i2v"][r["artist_norm"]] = np.array(r["vec"], dtype=np.float32)
-    if TWINS_PATH.exists():
-        for r in pq.read_table(TWINS_PATH).to_pylist():
+    if twins_path.exists():
+        for r in pq.read_table(twins_path).to_pylist():
             data["twins_album"][r["canonical_album_key"]] = {
                 "score": float(r.get("twin_score") or 0.0),
                 "count": int(r.get("twin_count") or 0),

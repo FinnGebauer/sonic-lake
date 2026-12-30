@@ -1,4 +1,4 @@
-.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours
+.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours test lint build-ui
 
 setup:
 	uv sync --extra ml
@@ -22,7 +22,13 @@ previews:
 	uv run python pipelines/enrich_previews.py
 
 test:
-	uv run pytest tests/test_core.py -v
+	uv run pytest tests/ -v
+
+lint:
+	uv run ruff check backend/app tests/
+
+build-ui:
+	PATH="/opt/homebrew/bin:$$PATH" npm --prefix frontend run build
 
 dbt:
 	cd dbt && uv run dbt seed --profiles-dir . && uv run dbt run --profiles-dir . && uv run dbt test --profiles-dir .

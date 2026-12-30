@@ -16,7 +16,8 @@ from pydantic import BaseModel
 import ranker
 import state_store
 from album_filters import is_non_studio_album, is_rerelease_title
-from deps import ROOT, USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_triage_map
+from config import get_settings
+from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_triage_map
 from text_norm import norm_text
 
 router = APIRouter()
@@ -165,11 +166,11 @@ def api_preview(
         [key],
     ).fetchone()
     if not row or not row[0]:
-        lr_pq = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
+        lr_pq = get_settings().bronze_path("raw_label_radar.parquet")
         if lr_pq.exists():
             row = con.execute(
-                f"select deezer_album_id, cover_url, cover_url from read_parquet('{lr_pq}') where canonical_album_key = ? limit 1",
-                [key],
+                "select deezer_album_id, cover_url, cover_url from read_parquet(?) where canonical_album_key = ? limit 1",
+                [str(lr_pq), key],
             ).fetchone()
 
     resolved_artist = artist
@@ -471,7 +472,7 @@ def api_label_radar(
     limit: int = Query(100, ge=1, le=250),
 ) -> dict:
     """New Releases Radar: studio drops from favorite artists + watched indie labels."""
-    lr_pq = ROOT / "data" / "bronze" / "raw_label_radar.parquet"
+    lr_pq = get_settings().bronze_path("raw_label_radar.parquet")
     if not lr_pq.exists():
         return {
             "count": 0, "total": 0, "unheard_count": 0, "known_artist_count": 0,
@@ -481,7 +482,7 @@ def api_label_radar(
     triage = get_triage_map()
     bc = get_bandcamp_meta()
     con = get_con()
-    cols = {r[0] for r in con.execute(f"describe select * from read_parquet('{lr_pq}')").fetchall()}
+    cols = {r[0] for r in con.execute("describe select * from read_parquet(?)", [str(lr_pq)]).fetchall()}
     src_expr = "source_kind" if "source_kind" in cols else "'label' as source_kind"
     bc_expr = "bandcamp_url" if "bandcamp_url" in cols else "'' as bandcamp_url"
     rows = con.execute(
@@ -490,9 +491,10 @@ def api_label_radar(
                label_musicdb_count, release_date, release_year, total_tracks, popularity,
                spotify_album_id, spotify_url, cover_url, deezer_album_id,
                is_unheard, in_musicdb, album_plays, artist_plays, crawled_at, {src_expr}, {bc_expr}
-        from read_parquet('{lr_pq}')
+        from read_parquet(?)
         order by release_date desc, artist_plays desc, popularity desc
-        """
+        """,
+        [str(lr_pq)],
     ).fetchall()
     con.close()
 

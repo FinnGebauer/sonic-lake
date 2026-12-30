@@ -285,3 +285,56 @@ def test_v23_caches_outcomes_musicdb_and_seen_live(tmp_path: Path) -> None:
     )
     assert "wishy" in state_store.get_seen_live_artist_norms(db_path=db)
     assert len(json.loads(live_bak.read_text())) == 1
+
+
+def test_settings_precedence_and_state_store_isolation(tmp_path: Path) -> None:
+    import os
+
+    import config
+
+    toml_file = tmp_path / "config.toml"
+    toml_data_dir = tmp_path / "toml_data"
+    env_data_dir = tmp_path / "env_data"
+    toml_vault_dir = tmp_path / "toml_vault"
+    toml_file.write_text(
+        f'data_dir = "{toml_data_dir}"\n'
+        f'vault_dir = "{toml_vault_dir}"\n'
+        'listenbrainz_user = "toml_user"\n'
+        'port = 9100\n'
+    )
+
+    keys = (
+        "SONIC_LAKE_CONFIG_PATH",
+        "SONIC_LAKE_DATA_DIR",
+        "SONIC_LAKE_VAULT_DIR",
+        "SONIC_LAKE_LISTENBRAINZ_USER",
+        "SONIC_LAKE_PORT",
+    )
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ["SONIC_LAKE_CONFIG_PATH"] = str(toml_file)
+        os.environ["SONIC_LAKE_DATA_DIR"] = str(env_data_dir)  # env must beat TOML
+        config.reset_settings()
+
+        s = config.get_settings()
+        assert s.config_file == toml_file.resolve()
+        assert s.data_dir == env_data_dir.resolve()
+        assert s.vault_dir == toml_vault_dir.resolve()
+        assert s.listenbrainz_user == "toml_user"
+        assert s.port == 9100
+
+        # Dynamic state_store resolution: no explicit db_path writes inside env_data_dir
+        state_store.init_state_store()
+        state_store.set_triage("test::isolated", "queued", "Test", "Isolated")
+        assert (env_data_dir / "user_state.sqlite").exists()
+        assert (env_data_dir / "user_triage_backup.json").exists()
+        assert state_store.get_triage_map()["test::isolated"] == "queued"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        config.reset_settings()

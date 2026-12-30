@@ -6,7 +6,8 @@ import numpy as np
 from fastapi import APIRouter, Query
 
 import state_store
-from deps import ROOT, get_con, get_towers, get_triage_map, get_vault_meta
+from config import get_settings
+from deps import get_con, get_towers, get_triage_map, get_vault_meta
 
 router = APIRouter()
 
@@ -288,10 +289,11 @@ def api_observatory() -> dict:
 
     concerts_by_yr: dict[int, int] = {}
     total_concerts = 0
-    concerts_pq = ROOT / "data" / "bronze" / "raw_concerts.parquet"
+    concerts_pq = get_settings().bronze_path("raw_concerts.parquet")
     if concerts_pq.exists():
         for yr_str, cnt in con.execute(
-            f"select substr(concert_date, 1, 4), count(*) from read_parquet('{concerts_pq}') where concert_date is not null and length(concert_date) >= 4 group by 1"
+            "select substr(concert_date, 1, 4), count(*) from read_parquet(?) where concert_date is not null and length(concert_date) >= 4 group by 1",
+            [str(concerts_pq)],
         ).fetchall():
             if yr_str and str(yr_str).isdigit():
                 concerts_by_yr[int(yr_str)] = int(cnt)

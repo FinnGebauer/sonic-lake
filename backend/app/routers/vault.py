@@ -18,13 +18,10 @@ from pydantic import BaseModel
 
 import ingest_vault
 import state_store
-from deps import ROOT, USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_vault_meta
+from config import get_settings
+from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_vault_meta
 
 router = APIRouter()
-
-VAULT_ROOT = Path.home() / "Music" / "Vault"
-VAULT_LIBRARY_ROOT = (VAULT_ROOT / "Library").resolve()
-ART_CACHE_DIR = Path("/tmp/sonic_vault_art_cache")
 
 AUDIO_MIME = {
     ".flac": "audio/flac",
@@ -47,8 +44,9 @@ class ScrobbleRequest(BaseModel):
 
 def _ensure_in_vault(path: Path) -> Path:
     resolved = path.resolve()
+    vault_library_root = get_settings().vault_library_dir
     try:
-        resolved.relative_to(VAULT_LIBRARY_ROOT)
+        resolved.relative_to(vault_library_root)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail="Path outside Vault library") from exc
     if not resolved.exists() or not resolved.is_file():
@@ -192,6 +190,7 @@ def api_vault_albums() -> dict:
 
     albums_out.sort(key=lambda x: (x["artist"].lower(), x["year"] or 0, x["album"].lower()))
 
+    settings = get_settings()
     return {
         "summary": {
             "total_albums": len(albums_out),
@@ -200,8 +199,8 @@ def api_vault_albums() -> dict:
             "total_tracks": total_tracks,
             "total_bytes": total_bytes,
             "total_duration_s": round(total_duration_s, 1),
-            "vault_path": str(VAULT_LIBRARY_ROOT),
-            "inbox_path": str(VAULT_ROOT / "_inbox"),
+            "vault_path": str(settings.vault_library_dir),
+            "inbox_path": str(settings.vault_inbox_dir),
             "listenbrainz_scrobble_ready": bool(os.getenv("LISTENBRAINZ_TOKEN")),
         },
         "albums": albums_out,
@@ -210,8 +209,8 @@ def api_vault_albums() -> dict:
 
 @router.post("/api/vault/rescan")
 def api_vault_rescan() -> dict:
-    """Re-index ~/Music/Vault/Library into Bronze Parquet on demand."""
-    n_alb, n_trk = ingest_vault.ingest_vault(VAULT_ROOT, workers=6)
+    """Re-index configured Vault Library into Bronze Parquet on demand."""
+    n_alb, n_trk = ingest_vault.ingest_vault(get_settings().vault_dir, workers=6)
     return {"ok": True, "albums": n_alb, "tracks": n_trk}
 
 
@@ -275,8 +274,9 @@ def api_vault_art(vault_album_id: str):
     if not alb:
         raise HTTPException(status_code=404, detail="Vault album not found")
 
+    settings = get_settings()
     if alb.get("cover_rel"):
-        cover_path = _ensure_in_vault(VAULT_LIBRARY_ROOT / alb["cover_rel"])
+        cover_path = _ensure_in_vault(settings.vault_library_dir / alb["cover_rel"])
         mime, _ = mimetypes.guess_type(str(cover_path))
         return FileResponse(
             cover_path,
@@ -284,9 +284,10 @@ def api_vault_art(vault_album_id: str):
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
-    # Extract embedded cover art from first track with attached_pic and cache in /tmp
-    ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cached = ART_CACHE_DIR / f"{vault_album_id}.jpg"
+    # Extract embedded cover art from first track with attached_pic and cache on disk
+    art_cache_dir = settings.vault_art_cache_dir
+    art_cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = art_cache_dir / f"{vault_album_id}.jpg"
     if cached.exists() and cached.stat().st_size > 0:
         return FileResponse(cached, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
@@ -316,7 +317,7 @@ def api_vault_extra(vault_album_id: str, idx: int):
     extras = json.loads(alb.get("extras_json") or "[]")
     if idx < 0 or idx >= len(extras):
         raise HTTPException(status_code=404, detail="Extra file index out of range")
-    file_path = _ensure_in_vault(VAULT_LIBRARY_ROOT / extras[idx]["rel_path"])
+    file_path = _ensure_in_vault(get_settings().vault_library_dir / extras[idx]["rel_path"])
     mime, _ = mimetypes.guess_type(str(file_path))
     return FileResponse(
         file_path,
@@ -465,12 +466,13 @@ def api_vault_audit() -> dict:
     # Bandcamp "Paid / High-Signal, Not Downloaded Yet" (filtering out unplayed NYP noise)
     bc_not_downloaded_high: list[dict] = []
     bc_nyp_quiet_count = 0
-    fan_pq = ROOT / "data" / "bronze" / "raw_bandcamp_fan.parquet"
+    fan_pq = get_settings().bronze_path("raw_bandcamp_fan.parquet")
     if fan_pq.exists():
         bcon = duckdb.connect()
         try:
             bc_rows = bcon.execute(
-                f"select canonical_album_key, artist, album, bandcamp_url from read_parquet('{fan_pq}') where kind = 'collection'"
+                "select canonical_album_key, artist, album, bandcamp_url from read_parquet(?) where kind = 'collection'",
+                [str(fan_pq)],
             ).fetchall()
             seen_bc: set[str] = set()
             for ck, art, alb, url in bc_rows:

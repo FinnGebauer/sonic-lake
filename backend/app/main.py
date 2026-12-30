@@ -19,7 +19,8 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import state_store  # noqa: E402
-from deps import DB_PATH, ROOT, get_con, get_towers, get_vault_meta  # noqa: E402
+from config import get_settings  # noqa: E402
+from deps import get_con, get_towers, get_vault_meta  # noqa: E402
 from routers import concerts, discover, galaxy, spotify, vault  # noqa: E402
 
 app = FastAPI(title="Sonic Lake API", version="3.0.0")
@@ -41,7 +42,8 @@ async def no_cache_html(request: Request, call_next):
 
 @app.on_event("startup")
 def _startup() -> None:
-    state_store.init_state_store(duckdb_path=DB_PATH)
+    settings = get_settings()
+    state_store.init_state_store(duckdb_path=settings.duckdb_path)
     get_towers()
 
 
@@ -96,6 +98,6 @@ app.include_router(concerts.router)
 app.include_router(spotify.router)
 app.include_router(vault.router)
 
-DIST_DIR = ROOT / "frontend" / "dist"
+DIST_DIR = get_settings().frontend_dist_dir
 if DIST_DIR.exists():
     app.mount("/", StaticFiles(directory=str(DIST_DIR), html=True), name="frontend")

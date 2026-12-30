@@ -6,30 +6,38 @@ import sys
 from pathlib import Path
 
 import duckdb
-from dotenv import load_dotenv
 from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-load_dotenv(ROOT / ".env")
 for _p in (ROOT / "ml", ROOT / "pipelines", Path(__file__).resolve().parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import ranker  # noqa: E402
 import state_store  # noqa: E402
+from config import Settings, get_settings  # noqa: E402
 
-DB_PATH = ROOT / "data" / "sonic_lake.duckdb"
+DB_PATH = get_settings().duckdb_path
 USER_AGENT = "SonicLake/3.0 (https://github.com/FinnGebauer/sonic-lake)"
 
 _TOWERS: dict | None = None
 _TOWERS_MTIME: tuple[float, ...] | None = None
-_BC_META_CACHE: tuple[tuple[float, float], dict] | None = None
-_VAULT_META_CACHE: tuple[tuple[float, float], dict] | None = None
+_BC_META_CACHE: tuple[tuple[str, float, str, float], dict] | None = None
+_VAULT_META_CACHE: tuple[tuple[str, float, str, float], dict] | None = None
+
+
+def reset_caches() -> None:
+    """Clear in-memory parquet/ML caches (used after config changes or in tests)."""
+    global _TOWERS, _TOWERS_MTIME, _BC_META_CACHE, _VAULT_META_CACHE
+    _TOWERS = None
+    _TOWERS_MTIME = None
+    _BC_META_CACHE = None
+    _VAULT_META_CACHE = None
 
 
 def get_con() -> duckdb.DuckDBPyConnection:
     """Open the analytics warehouse strictly read-only to prevent DuckDB rw/ro lock races."""
-    return duckdb.connect(str(DB_PATH), read_only=True)
+    return duckdb.connect(str(get_settings().duckdb_path), read_only=True)
 
 
 def get_towers() -> dict:
@@ -50,10 +58,13 @@ def get_triage_map() -> dict[str, str]:
 def get_bandcamp_meta() -> dict:
     """Load owned Bandcamp collection keys, wishlist map, and exact Bandcamp album URLs (mtime-cached)."""
     global _BC_META_CACHE
-    fan_pq = ROOT / "data" / "bronze" / "raw_bandcamp_fan.parquet"
-    wc_pq = ROOT / "data" / "bronze" / "raw_bandcamp_wildcards.parquet"
+    settings: Settings = get_settings()
+    fan_pq = settings.bronze_path("raw_bandcamp_fan.parquet")
+    wc_pq = settings.bronze_path("raw_bandcamp_wildcards.parquet")
     sig = (
+        str(fan_pq),
         fan_pq.stat().st_mtime if fan_pq.exists() else 0.0,
+        str(wc_pq),
         wc_pq.stat().st_mtime if wc_pq.exists() else 0.0,
     )
     if _BC_META_CACHE and _BC_META_CACHE[0] == sig:
@@ -67,7 +78,8 @@ def get_bandcamp_meta() -> dict:
     try:
         if fan_pq.exists():
             for kind, ck, url in con.execute(
-                f"select kind, canonical_album_key, bandcamp_url from read_parquet('{fan_pq}')"
+                "select kind, canonical_album_key, bandcamp_url from read_parquet(?)",
+                [str(fan_pq)],
             ).fetchall():
                 if not ck:
                     continue
@@ -79,7 +91,8 @@ def get_bandcamp_meta() -> dict:
                     url_map[ck] = url
         if wc_pq.exists():
             for ck, url in con.execute(
-                f"select canonical_album_key, bandcamp_url from read_parquet('{wc_pq}')"
+                "select canonical_album_key, bandcamp_url from read_parquet(?)",
+                [str(wc_pq)],
             ).fetchall():
                 if ck and url and ck not in url_map:
                     url_map[ck] = url
@@ -96,10 +109,13 @@ def get_bandcamp_meta() -> dict:
 def get_vault_meta() -> dict:
     """Load locally owned Vault albums & tracks from Bronze Parquet with mtime hot-reload."""
     global _VAULT_META_CACHE
-    alb_pq = ROOT / "data" / "bronze" / "raw_local_library_albums.parquet"
-    trk_pq = ROOT / "data" / "bronze" / "raw_local_library_tracks.parquet"
+    settings: Settings = get_settings()
+    alb_pq = settings.bronze_path("raw_local_library_albums.parquet")
+    trk_pq = settings.bronze_path("raw_local_library_tracks.parquet")
     sig = (
+        str(alb_pq),
         alb_pq.stat().st_mtime if alb_pq.exists() else 0.0,
+        str(trk_pq),
         trk_pq.stat().st_mtime if trk_pq.exists() else 0.0,
     )
     if _VAULT_META_CACHE and _VAULT_META_CACHE[0] == sig:
@@ -113,8 +129,8 @@ def get_vault_meta() -> dict:
     if alb_pq.exists():
         con = duckdb.connect()
         try:
-            cols = [c[0] for c in con.execute(f"describe select * from read_parquet('{alb_pq}')").fetchall()]
-            for row in con.execute(f"select * from read_parquet('{alb_pq}')").fetchall():
+            cols = [c[0] for c in con.execute("describe select * from read_parquet(?)", [str(alb_pq)]).fetchall()]
+            for row in con.execute("select * from read_parquet(?)", [str(alb_pq)]).fetchall():
                 item = dict(zip(cols, row))
                 vid = item["vault_album_id"]
                 ck = item["canonical_album_key"]
@@ -125,9 +141,10 @@ def get_vault_meta() -> dict:
                     if prev is None or (item.get("is_lossless") and not prev.get("is_lossless")):
                         albums_by_key[ck] = item
             if trk_pq.exists():
-                tcols = [c[0] for c in con.execute(f"describe select * from read_parquet('{trk_pq}')").fetchall()]
+                tcols = [c[0] for c in con.execute("describe select * from read_parquet(?)", [str(trk_pq)]).fetchall()]
                 for row in con.execute(
-                    f"select * from read_parquet('{trk_pq}') order by vault_album_id, disc_num, track_num"
+                    "select * from read_parquet(?) order by vault_album_id, disc_num, track_num",
+                    [str(trk_pq)],
                 ).fetchall():
                     tr = dict(zip(tcols, row))
                     tracks_by_id[tr["track_id"]] = tr

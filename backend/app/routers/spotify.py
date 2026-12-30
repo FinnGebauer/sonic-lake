@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 import state_store
+from config import get_settings
 from deps import USER_AGENT, get_con, get_spotify_user
 from text_norm import make_canonical_key, norm_text
 
@@ -85,8 +86,9 @@ def _append_album_tracks_dedup(sp, playlist_id: str, uris: list[str]) -> tuple[i
     return len(dedup), len(uris) - len(dedup)
 
 
-def _fetch_live_lb_listens(username: str = "Yndi_", force: bool = False) -> tuple[list[tuple[str, str, str]], bool]:
+def _fetch_live_lb_listens(username: str | None = None, force: bool = False) -> tuple[list[tuple[str, str, str]], bool]:
     global _LB_LIVE_CACHE
+    username = username or get_settings().listenbrainz_user
     now = time.time()
     if not force and _LB_LIVE_CACHE and _LB_LIVE_CACHE[0] > now:
         return _LB_LIVE_CACHE[1], True

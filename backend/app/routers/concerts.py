@@ -10,7 +10,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 import state_store
-from deps import ROOT, get_con
+from config import get_settings
+from deps import get_con
 from text_norm import norm_text
 
 router = APIRouter()
@@ -71,9 +72,10 @@ def api_copenhagen_tours(
     venue: str | None = Query(None),
     include_all: bool = Query(False),
 ) -> dict:
-    matches_pq = ROOT / "data" / "bronze" / "raw_copenhagen_matches.parquet"
-    events_pq = ROOT / "data" / "bronze" / "raw_copenhagen_events.parquet"
-    gcal_pq = ROOT / "data" / "bronze" / "raw_gcal_events.parquet"
+    settings = get_settings()
+    matches_pq = settings.bronze_path("raw_copenhagen_matches.parquet")
+    events_pq = settings.bronze_path("raw_copenhagen_events.parquet")
+    gcal_pq = settings.bronze_path("raw_gcal_events.parquet")
     if not matches_pq.exists() and not events_pq.exists():
         return {
             "matched_count": 0, "all_count": 0, "wishlist_count": 0,
@@ -91,11 +93,12 @@ def api_copenhagen_tours(
     calendar_synced_at = None
     if gcal_pq.exists():
         grows = con.execute(
-            f"""
+            """
             select event_date, calendar, title, title_norm, location, all_day,
                    start_time, end_time, evening_conflict, synced_at
-            from read_parquet('{gcal_pq}')
-            """
+            from read_parquet(?)
+            """,
+            [str(gcal_pq)],
         ).fetchall()
         if grows:
             calendar_synced_at = grows[0][9]
@@ -140,13 +143,14 @@ def api_copenhagen_tours(
     updated_at = None
     if matches_pq.exists():
         mrows = con.execute(
-            f"""
+            """
             select show_id, venue, venue_group, event_date, event_time, title, subtitle,
                    ticket_status, image_url, event_url, ticket_url, matched_artist,
                    artist_norm, match_tier, priority, plays, seen_live,
                    times_seen_live, musicdb_albums, musicdb_favs, is_unheard_rec, crawled_at
-            from read_parquet('{matches_pq}')
-            """
+            from read_parquet(?)
+            """,
+            [str(matches_pq)],
         ).fetchall()
         if mrows:
             updated_at = mrows[0][21]
@@ -213,11 +217,12 @@ def api_copenhagen_tours(
     venue_counts: dict[str, int] = {}
     if events_pq.exists():
         erows = con.execute(
-            f"""
+            """
             select venue, venue_group, event_date, event_time, title, subtitle, genre,
                    ticket_status, image_url, event_url, ticket_url, crawled_at
-            from read_parquet('{events_pq}')
-            """
+            from read_parquet(?)
+            """,
+            [str(events_pq)],
         ).fetchall()
         all_count = len(erows)
         if not updated_at and erows:

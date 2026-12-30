@@ -15,19 +15,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-DATA_DIR = ROOT / "data"
-STATE_DB_PATH = DATA_DIR / "user_state.sqlite"
-BACKUP_JSON_PATH = DATA_DIR / "user_triage_backup.json"
-CONCERT_RSVP_BACKUP_PATH = DATA_DIR / "user_concert_rsvp_backup.json"
-OUTCOMES_BACKUP_PATH = DATA_DIR / "user_outcomes_backup.json"
-SEEN_LIVE_BACKUP_PATH = DATA_DIR / "user_seen_live_backup.json"
-MUSICDB_PENDING_PATH = DATA_DIR / "musicdb_pending.json"
+from config import get_settings
+
+_INITIAL_SETTINGS = get_settings()
+ROOT = _INITIAL_SETTINGS.repo_root
+DATA_DIR = _INITIAL_SETTINGS.data_dir
+STATE_DB_PATH = _INITIAL_SETTINGS.state_db_path
+BACKUP_JSON_PATH = _INITIAL_SETTINGS.triage_backup_path
+CONCERT_RSVP_BACKUP_PATH = _INITIAL_SETTINGS.concert_rsvp_backup_path
+OUTCOMES_BACKUP_PATH = _INITIAL_SETTINGS.outcomes_backup_path
+SEEN_LIVE_BACKUP_PATH = _INITIAL_SETTINGS.seen_live_backup_path
+MUSICDB_PENDING_PATH = _INITIAL_SETTINGS.musicdb_pending_path
 
 
-def _connect(db_path: Path = STATE_DB_PATH) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path), timeout=10.0)
+def _db(db_path: Path | None) -> Path:
+    return db_path if db_path is not None else get_settings().state_db_path
+
+
+def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+    resolved = _db(db_path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(resolved), timeout=10.0)
     con.execute("PRAGMA journal_mode=WAL")
     con.row_factory = sqlite3.Row
     return con
@@ -35,11 +43,13 @@ def _connect(db_path: Path = STATE_DB_PATH) -> sqlite3.Connection:
 
 def init_state_store(
     duckdb_path: Path | None = None,
-    db_path: Path = STATE_DB_PATH,
-    backup_path: Path = BACKUP_JSON_PATH,
+    db_path: Path | None = None,
+    backup_path: Path | None = None,
 ) -> None:
     """Create SQLite state tables and perform one-time migration from legacy DuckDB app_state."""
-    with _connect(db_path) as con:
+    resolved_db = _db(db_path)
+    resolved_backup = backup_path if backup_path is not None else get_settings().triage_backup_path
+    with _connect(resolved_db) as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS user_triage (
                 canonical_album_key TEXT PRIMARY KEY,
@@ -88,7 +98,7 @@ def init_state_store(
         existing = con.execute("SELECT COUNT(*) FROM user_triage").fetchone()[0]
         if existing == 0 and duckdb_path and duckdb_path.exists():
             _migrate_from_duckdb(con, duckdb_path)
-            _write_backup(con, backup_path)
+            _write_backup(con, resolved_backup)
 
 
 def _migrate_from_duckdb(sqlite_con: sqlite3.Connection, duckdb_path: Path) -> None:
@@ -135,16 +145,18 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _write_backup(con: sqlite3.Connection, backup_path: Path = BACKUP_JSON_PATH) -> None:
+def _write_backup(con: sqlite3.Connection, backup_path: Path | None = None) -> None:
+    target = backup_path if backup_path is not None else get_settings().triage_backup_path
     rows = con.execute(
         "SELECT canonical_album_key, status, artist, album, updated_at FROM user_triage ORDER BY updated_at DESC"
     ).fetchall()
     payload = [dict(r) for r in rows]
-    backup_path.parent.mkdir(parents=True, exist_ok=True)
-    backup_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
-def get_triage_map(db_path: Path = STATE_DB_PATH) -> dict[str, str]:
+def get_triage_map(db_path: Path | None = None) -> dict[str, str]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return {}
     with _connect(db_path) as con:
@@ -152,7 +164,8 @@ def get_triage_map(db_path: Path = STATE_DB_PATH) -> dict[str, str]:
         return {r["canonical_album_key"]: r["status"] for r in rows}
 
 
-def get_dismissed_keys(db_path: Path = STATE_DB_PATH) -> list[str]:
+def get_dismissed_keys(db_path: Path | None = None) -> list[str]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:
@@ -160,8 +173,9 @@ def get_dismissed_keys(db_path: Path = STATE_DB_PATH) -> list[str]:
         return [r["canonical_album_key"] for r in rows]
 
 
-def get_positive_keys(limit: int = 30, db_path: Path = STATE_DB_PATH) -> list[str]:
+def get_positive_keys(limit: int = 30, db_path: Path | None = None) -> list[str]:
     """Return recently saved/queued album keys (most recent first) for positive Rocchio steering."""
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:
@@ -180,8 +194,9 @@ def get_positive_keys(limit: int = 30, db_path: Path = STATE_DB_PATH) -> list[st
 
 def get_triage_rows(
     statuses: Iterable[str] | None = None,
-    db_path: Path = STATE_DB_PATH,
+    db_path: Path | None = None,
 ) -> list[dict]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:
@@ -204,9 +219,10 @@ def set_triage(
     status: str,
     artist: str | None = None,
     album: str | None = None,
-    db_path: Path = STATE_DB_PATH,
-    backup_path: Path = BACKUP_JSON_PATH,
+    db_path: Path | None = None,
+    backup_path: Path | None = None,
 ) -> None:
+    db_path = _db(db_path)
     now = _now_iso()
     with _connect(db_path) as con:
         if status == "clear":
@@ -232,9 +248,9 @@ def log_playlist_run(
     playlist_name: str,
     spotify_url: str,
     album_count: int,
-    db_path: Path = STATE_DB_PATH,
+    db_path: Path | None = None,
 ) -> None:
-    with _connect(db_path) as con:
+    with _connect(_db(db_path)) as con:
         con.execute(
             """
             INSERT OR REPLACE INTO playlist_runs (run_id, playlist_name, spotify_url, album_count, created_at)
@@ -244,7 +260,8 @@ def log_playlist_run(
         )
 
 
-def get_kv(key: str, default: str | None = None, db_path: Path = STATE_DB_PATH) -> str | None:
+def get_kv(key: str, default: str | None = None, db_path: Path | None = None) -> str | None:
+    db_path = _db(db_path)
     if not db_path.exists():
         return default
     with _connect(db_path) as con:
@@ -259,8 +276,8 @@ def get_kv(key: str, default: str | None = None, db_path: Path = STATE_DB_PATH) 
         return row["v"] if row else default
 
 
-def set_kv(key: str, value: str, db_path: Path = STATE_DB_PATH) -> None:
-    with _connect(db_path) as con:
+def set_kv(key: str, value: str, db_path: Path | None = None) -> None:
+    with _connect(_db(db_path)) as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS app_kv (
                 k TEXT PRIMARY KEY,
@@ -274,7 +291,8 @@ def set_kv(key: str, value: str, db_path: Path = STATE_DB_PATH) -> None:
         )
 
 
-def get_recent_forgotten_keys(last_n_batches: int = 2, db_path: Path = STATE_DB_PATH) -> set[str]:
+def get_recent_forgotten_keys(last_n_batches: int = 2, db_path: Path | None = None) -> set[str]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return set()
     with _connect(db_path) as con:
@@ -314,9 +332,9 @@ def get_recent_forgotten_keys(last_n_batches: int = 2, db_path: Path = STATE_DB_
         return {r["canonical_album_key"] for r in rows}
 
 
-def record_forgotten_batch(batch_id: str, album_keys: Iterable[str], db_path: Path = STATE_DB_PATH) -> None:
+def record_forgotten_batch(batch_id: str, album_keys: Iterable[str], db_path: Path | None = None) -> None:
     now = _now_iso()
-    with _connect(db_path) as con:
+    with _connect(_db(db_path)) as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS forgotten_playlist_history (
                 batch_id TEXT NOT NULL,
@@ -356,7 +374,8 @@ def _ensure_concert_rsvp_table(con: sqlite3.Connection) -> None:
     """)
 
 
-def get_concert_rsvp_map(db_path: Path = STATE_DB_PATH) -> dict[str, str]:
+def get_concert_rsvp_map(db_path: Path | None = None) -> dict[str, str]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return {}
     with _connect(db_path) as con:
@@ -371,9 +390,11 @@ def set_concert_rsvp(
     artist: str | None = None,
     venue: str | None = None,
     event_date: str | None = None,
-    db_path: Path = STATE_DB_PATH,
-    backup_path: Path = CONCERT_RSVP_BACKUP_PATH,
+    db_path: Path | None = None,
+    backup_path: Path | None = None,
 ) -> None:
+    db_path = _db(db_path)
+    resolved_backup = backup_path if backup_path is not None else get_settings().concert_rsvp_backup_path
     with _connect(db_path) as con:
         _ensure_concert_rsvp_table(con)
         if status == "clear":
@@ -395,8 +416,8 @@ def set_concert_rsvp(
         rows = con.execute(
             "SELECT show_id, status, artist, venue, event_date, updated_at FROM concert_rsvp ORDER BY event_date, artist"
         ).fetchall()
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
+        resolved_backup.parent.mkdir(parents=True, exist_ok=True)
+        resolved_backup.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
 
 
 # -------------------- v2.3 Tables: Snapshot Cache, Deezer Cache, Outcomes, MusicDB Staging, Seen Live --------------------
@@ -461,7 +482,8 @@ def _ensure_v23_tables(con: sqlite3.Connection) -> None:
 # --- Spotify Playlist Snapshot Cache ---
 
 
-def get_playlist_cache(playlist_id: str, db_path: Path = STATE_DB_PATH) -> dict | None:
+def get_playlist_cache(playlist_id: str, db_path: Path | None = None) -> dict | None:
+    db_path = _db(db_path)
     if not db_path.exists():
         return None
     with _connect(db_path) as con:
@@ -492,9 +514,9 @@ def set_playlist_cache(
     album_count: int,
     total_tracks: int,
     albums: list[dict],
-    db_path: Path = STATE_DB_PATH,
+    db_path: Path | None = None,
 ) -> None:
-    with _connect(db_path) as con:
+    with _connect(_db(db_path)) as con:
         _ensure_v23_tables(con)
         con.execute(
             """
@@ -513,7 +535,8 @@ def set_playlist_cache(
         )
 
 
-def invalidate_playlist_cache(playlist_id: str, db_path: Path = STATE_DB_PATH) -> None:
+def invalidate_playlist_cache(playlist_id: str, db_path: Path | None = None) -> None:
+    db_path = _db(db_path)
     if not db_path.exists():
         return
     with _connect(db_path) as con:
@@ -521,8 +544,9 @@ def invalidate_playlist_cache(playlist_id: str, db_path: Path = STATE_DB_PATH) -
         con.execute("DELETE FROM spotify_playlist_cache WHERE playlist_id = ?", (playlist_id,))
 
 
-def get_all_playlist_album_counts(db_path: Path = STATE_DB_PATH) -> dict[str, dict]:
+def get_all_playlist_album_counts(db_path: Path | None = None) -> dict[str, dict]:
     """Return {playlist_id: {snapshot_id, album_count, total_tracks}} for instant Sidebar album counts."""
+    db_path = _db(db_path)
     if not db_path.exists():
         return {}
     with _connect(db_path) as con:
@@ -543,7 +567,8 @@ def get_all_playlist_album_counts(db_path: Path = STATE_DB_PATH) -> dict[str, di
 # --- On-Demand Deezer Preview Cache ---
 
 
-def get_deezer_cache(canonical_album_key: str, db_path: Path = STATE_DB_PATH) -> dict | None:
+def get_deezer_cache(canonical_album_key: str, db_path: Path | None = None) -> dict | None:
+    db_path = _db(db_path)
     if not db_path.exists():
         return None
     with _connect(db_path) as con:
@@ -560,9 +585,9 @@ def set_deezer_cache(
     deezer_album_id: int | None,
     cover_url: str | None = None,
     status: str = "hit",
-    db_path: Path = STATE_DB_PATH,
+    db_path: Path | None = None,
 ) -> None:
-    with _connect(db_path) as con:
+    with _connect(_db(db_path)) as con:
         _ensure_v23_tables(con)
         con.execute(
             """
@@ -574,8 +599,9 @@ def set_deezer_cache(
         )
 
 
-def get_deezer_cache_map(db_path: Path = STATE_DB_PATH) -> dict[str, tuple[int, str]]:
+def get_deezer_cache_map(db_path: Path | None = None) -> dict[str, tuple[int, str]]:
     """Return {canonical_album_key: (deezer_album_id, cover_url)} for all cached hits."""
+    db_path = _db(db_path)
     if not db_path.exists():
         return {}
     with _connect(db_path) as con:
@@ -612,11 +638,13 @@ def record_album_outcome(
     artist: str | None = None,
     album: str | None = None,
     allow_downgrade: bool = False,
-    db_path: Path = STATE_DB_PATH,
-    backup_path: Path = OUTCOMES_BACKUP_PATH,
+    db_path: Path | None = None,
+    backup_path: Path | None = None,
 ) -> None:
     if not canonical_album_key or outcome not in OUTCOME_WEIGHTS:
         return
+    db_path = _db(db_path)
+    resolved_backup = backup_path if backup_path is not None else get_settings().outcomes_backup_path
     weight = OUTCOME_WEIGHTS[outcome]
     with _connect(db_path) as con:
         _ensure_v23_tables(con)
@@ -643,11 +671,12 @@ def record_album_outcome(
         rows = con.execute(
             "SELECT canonical_album_key, outcome, weight, artist, album, updated_at FROM album_outcomes ORDER BY updated_at DESC"
         ).fetchall()
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
+        resolved_backup.parent.mkdir(parents=True, exist_ok=True)
+        resolved_backup.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
 
 
-def get_outcome_signals(db_path: Path = STATE_DB_PATH) -> list[dict]:
+def get_outcome_signals(db_path: Path | None = None) -> list[dict]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:
@@ -669,9 +698,11 @@ def stage_musicdb_album(
     album: str,
     row_dict: dict,
     tsv_row: str,
-    db_path: Path = STATE_DB_PATH,
-    pending_path: Path = MUSICDB_PENDING_PATH,
+    db_path: Path | None = None,
+    pending_path: Path | None = None,
 ) -> None:
+    db_path = _db(db_path)
+    resolved_pending = pending_path if pending_path is not None else get_settings().musicdb_pending_path
     with _connect(db_path) as con:
         _ensure_v23_tables(con)
         con.execute(
@@ -691,23 +722,26 @@ def stage_musicdb_album(
                 _now_iso(),
             ),
         )
-        _write_musicdb_pending(con, pending_path)
+        _write_musicdb_pending(con, resolved_pending)
 
 
 def remove_musicdb_staged(
     canonical_album_key: str,
-    db_path: Path = STATE_DB_PATH,
-    pending_path: Path = MUSICDB_PENDING_PATH,
+    db_path: Path | None = None,
+    pending_path: Path | None = None,
 ) -> None:
+    db_path = _db(db_path)
+    resolved_pending = pending_path if pending_path is not None else get_settings().musicdb_pending_path
     if not db_path.exists():
         return
     with _connect(db_path) as con:
         _ensure_v23_tables(con)
         con.execute("DELETE FROM musicdb_staging WHERE canonical_album_key = ?", (canonical_album_key,))
-        _write_musicdb_pending(con, pending_path)
+        _write_musicdb_pending(con, resolved_pending)
 
 
-def get_musicdb_staged(db_path: Path = STATE_DB_PATH) -> list[dict]:
+def get_musicdb_staged(db_path: Path | None = None) -> list[dict]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:
@@ -753,9 +787,11 @@ def log_seen_live(
     event_date: str = "",
     rating: float | None = None,
     notes: str = "",
-    db_path: Path = STATE_DB_PATH,
-    backup_path: Path = SEEN_LIVE_BACKUP_PATH,
+    db_path: Path | None = None,
+    backup_path: Path | None = None,
 ) -> None:
+    db_path = _db(db_path)
+    resolved_backup = backup_path if backup_path is not None else get_settings().seen_live_backup_path
     with _connect(db_path) as con:
         _ensure_v23_tables(con)
         con.execute(
@@ -769,11 +805,12 @@ def log_seen_live(
         rows = con.execute(
             "SELECT show_id, artist, artist_norm, venue, event_date, rating, notes, created_at FROM seen_live_log ORDER BY event_date DESC"
         ).fetchall()
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        backup_path.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
+        resolved_backup.parent.mkdir(parents=True, exist_ok=True)
+        resolved_backup.write_text(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
 
 
-def get_seen_live_rows(db_path: Path = STATE_DB_PATH) -> list[dict]:
+def get_seen_live_rows(db_path: Path | None = None) -> list[dict]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:
@@ -784,11 +821,12 @@ def get_seen_live_rows(db_path: Path = STATE_DB_PATH) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_seen_live_artist_norms(db_path: Path = STATE_DB_PATH) -> set[str]:
+def get_seen_live_artist_norms(db_path: Path | None = None) -> set[str]:
     return {r["artist_norm"] for r in get_seen_live_rows(db_path=db_path) if r.get("artist_norm")}
 
 
-def get_concert_rsvp_rows(db_path: Path = STATE_DB_PATH) -> list[dict]:
+def get_concert_rsvp_rows(db_path: Path | None = None) -> list[dict]:
+    db_path = _db(db_path)
     if not db_path.exists():
         return []
     with _connect(db_path) as con:

@@ -25,5 +25,9 @@ dbt/dbt_packages/
 frontend/node_modules/
 frontend/dist/
 
+# Tauri Desktop (Rust build artifacts)
+src-tauri/target/
+src-tauri/gen/
+
 # OS
 .DS_Store

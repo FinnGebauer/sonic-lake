@@ -1,4 +1,4 @@
-.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours test lint build-ui
+.PHONY: setup ingest-musicdb ingest-lb ingest-lb-inc crawl previews dbt insights ppr item2vec clap eval recommend label-radar cph-tours test lint build-ui build-desktop install-desktop
 
 setup:
 	uv sync --extra ml
@@ -71,6 +71,14 @@ dev-ui:
 
 install-app:
 	uv run python scripts/install_mac_app.py
+
+build-desktop: build-ui
+	PATH="/opt/homebrew/bin:$$HOME/.cargo/bin:$$PATH" ./frontend/node_modules/.bin/tauri build --bundles app
+
+install-desktop: build-desktop
+	rm -rf "$$HOME/Applications/Sonic Lake.app"
+	cp -R "src-tauri/target/release/bundle/macos/Sonic Lake.app" "$$HOME/Applications/Sonic Lake.app"
+	@echo "✓ Installed native Sonic Lake.app -> $$HOME/Applications/Sonic Lake.app"
 
 stop:
 	@if [ -f /tmp/sonic_lake.pid ]; then kill $$(cat /tmp/sonic_lake.pid) 2>/dev/null || true; rm -f /tmp/sonic_lake.pid; echo "Stopped Sonic Lake."; else echo "Not running."; fi

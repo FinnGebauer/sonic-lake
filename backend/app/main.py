@@ -49,7 +49,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Sonic Lake API", version="3.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|tauri://localhost|http://tauri\.localhost)$",
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )

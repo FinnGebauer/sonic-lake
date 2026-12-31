@@ -92,6 +92,7 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
     """Return unified CLAP 512-D + Scene Graph constellation neighbors for a selected star."""
     con = get_con()
     towers = get_towers()
+    vault = get_vault_meta()
     anorm = key.split("::", 1)[0] if "::" in key else ""
 
     meta_rows = con.execute(
@@ -115,12 +116,30 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
     for r in meta_rows:
         by_artist.setdefault(r[3], []).append(r)
 
+    # If a local CD/Vault album isn't CLAP-embedded yet, fall back to an embedded album by the same artist
+    resolved_key = key
+    used_artist_proxy = False
+    if resolved_key not in towers["clap"] and anorm:
+        art_cands = [r for r in (by_artist.get(anorm) or []) if r[0] in towers["clap"]]
+        if art_cands:
+            art_cands.sort(key=lambda x: (bool(x[6]), int(x[4] or 0)), reverse=True)
+            resolved_key = art_cands[0][0]
+            used_artist_proxy = True
+
+    def _enrich_vault(ck: str) -> dict:
+        v_alb = vault["albums_by_key"].get(ck)
+        return {
+            "owned_vault": v_alb is not None,
+            "vault_album_id": v_alb["vault_album_id"] if v_alb else None,
+            "vault_lossless": bool(v_alb.get("is_lossless")) if v_alb else False,
+        }
+
     clap_nbrs: list[dict] = []
-    if key in towers["clap"]:
-        qv = towers["clap"][key]["vec"]
+    if resolved_key in towers["clap"]:
+        qv = towers["clap"][resolved_key]["vec"]
         scored = []
         for ok, info in towers["clap"].items():
-            if ok == key or ok not in by_key:
+            if ok in (key, resolved_key) or ok not in by_key:
                 continue
             scored.append((float(np.dot(qv, info["vec"])), ok))
         scored.sort(reverse=True)
@@ -130,10 +149,11 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
                 "key": ok, "artist": m[1], "album": m[2], "year": int(m[4] or 0),
                 "unheard": bool(m[5]), "score": round(sc, 3), "layer": "clap",
                 "reason": f"CLAP 512-D ({sc * 100:.0f}%)",
+                **_enrich_vault(ok),
             })
 
     scene_nbrs: list[dict] = []
-    seen_scene_keys: set[str] = {key}
+    seen_scene_keys: set[str] = {key, resolved_key}
     if anorm:
         edge_rows = con.execute(
             """
@@ -152,6 +172,8 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
         for other_art, etype, ew in edge_rows:
             cands = [x for x in (by_artist.get(other_art) or []) if x[0] in towers["clap"]]
             if not cands:
+                cands = list(by_artist.get(other_art) or [])
+            if not cands:
                 continue
             cands_sorted = sorted(cands, key=lambda x: (bool(x[6]), int(x[4] or 0)), reverse=True)
             m = cands_sorted[0]
@@ -168,12 +190,19 @@ def api_neighbors(key: str = Query(...), top_k: int = Query(10, ge=3, le=20)) ->
                 "key": m[0], "artist": m[1], "album": m[2], "year": int(m[4] or 0),
                 "unheard": bool(m[5]), "score": round(float(ew), 2), "layer": "scene",
                 "reason": pretty_edge,
+                **_enrich_vault(m[0]),
             })
             if len(scene_nbrs) >= 8:
                 break
 
     con.close()
-    return {"key": key, "clap": clap_nbrs, "scene": scene_nbrs}
+    return {
+        "key": key,
+        "resolved_key": resolved_key if resolved_key in towers["clap"] else None,
+        "used_artist_proxy": used_artist_proxy,
+        "clap": clap_nbrs,
+        "scene": scene_nbrs,
+    }
 
 
 @router.get("/api/observatory")

@@ -26,7 +26,7 @@ import PlaylistView from "./components/PlaylistView.jsx";
 import VaultView from "./components/VaultView.jsx";
 import SpotlightModal from "./components/SpotlightModal.jsx";
 import SystemHealthDrawer from "./components/SystemHealthDrawer.tsx";
-import AmbientGalaxyBackdrop from "./components/AmbientGalaxyBackdrop.tsx";
+import NowPlayingStarDrawer from "./components/NowPlayingStarDrawer.tsx";
 import {
   getCopenhagenTours,
   getHealth,
@@ -61,30 +61,14 @@ export default function App() {
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [playlistsData, setPlaylistsData] = useState(null);
   const [tracklistOpen, setTracklistOpen] = useState(false);
-  const [ambientGalaxy, setAmbientGalaxy] = useState(() => {
-    try {
-      const saved = window.localStorage.getItem("sonic_lake_ambient_galaxy");
-      return saved === null ? true : saved === "true";
-    } catch {
-      return true;
-    }
-  });
-
-  function toggleAmbientGalaxy() {
-    setAmbientGalaxy(prev => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem("sonic_lake_ambient_galaxy", String(next));
-      } catch (_) {}
-      return next;
-    });
-  }
+  const [starDrawerOpen, setStarDrawerOpen] = useState(false);
 
   const isDesktopApp = typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 
-  // Dual-deck gapless audio player (lossless Vault + 30s previews + macOS Media Keys + resume)
+  // Dual-deck gapless audio player (lossless Vault + Up Next album queue + macOS Media Keys + resume)
   const {
     nowPlaying,
+    albumQueue,
     isPlaying,
     curTime,
     durTime,
@@ -96,6 +80,9 @@ export default function App() {
     playVaultAlbum,
     playAlbum,
     switchTrack,
+    enqueueVaultAlbum,
+    removeQueuedAlbum,
+    clearAlbumQueue,
   } = useAudioPlayer();
 
   async function refreshPlaylists(force = false) {
@@ -215,13 +202,14 @@ export default function App() {
   }
 
   return (
-    <div className="relative min-h-screen flex flex-col lg:flex-row pb-16" style={{ color: "var(--sl-text)" }}>
-      <AmbientGalaxyBackdrop
-        nowPlaying={nowPlaying}
-        isPlaying={isPlaying}
-        enabled={ambientGalaxy}
-        dimmed={tab === "observatory"}
-      />
+    <div className="min-h-screen flex flex-col lg:flex-row pb-16" style={{ background: "var(--sl-bg)", color: "var(--sl-text)" }}>
+      {isDesktopApp && (
+        <div
+          data-tauri-drag-region
+          className="fixed top-0 left-0 right-0 h-7 z-40 select-none"
+          aria-hidden="true"
+        />
+      )}
       {/* Mobile / Tablet Compact Top Bar */}
       <header className="lg:hidden sticky top-0 z-30 border-b sl-divider px-4 py-2.5 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--sl-rail)" }}>
         <div className="flex items-center gap-2">
@@ -256,7 +244,11 @@ export default function App() {
       </header>
 
       {/* Desktop Slim Persistent Left Sidebar Rail */}
-      <aside className="relative z-20 hidden lg:flex flex-col justify-between w-[232px] shrink-0 sl-rail border-r sticky top-0 h-[calc(100vh-58px)] overflow-y-auto p-3.5 select-none">
+      <aside
+        className={`relative z-20 hidden lg:flex flex-col justify-between w-[232px] shrink-0 sl-rail border-r sticky top-0 h-[calc(100vh-58px)] overflow-y-auto px-3.5 pb-3.5 select-none ${
+          isDesktopApp ? "pt-8" : "pt-3.5"
+        }`}
+      >
         <div className="space-y-5">
           {/* Brand Header + Direct Shortcut into Observatory Timeline */}
           <div className="px-1.5 space-y-1">
@@ -413,27 +405,6 @@ export default function App() {
         {/* Bottom System Health & Server Controls */}
         <div className="pt-3 border-t sl-divider space-y-1.5">
           <button
-            onClick={toggleAmbientGalaxy}
-            className="sl-btn-ghost w-full flex items-center justify-between px-2.5 py-1.5 text-[11px]"
-            title="Toggle ambient living 512-D starfield behind the app"
-          >
-            <span className="flex items-center gap-1.5">
-              <Sparkles className="w-3 h-3" style={{ color: ambientGalaxy ? "var(--sl-accent-2)" : "var(--sl-muted)" }} />
-              <span>Starfield BG</span>
-            </span>
-            <span
-              className="sl-mono text-[10px] px-1.5 py-0 rounded"
-              style={
-                ambientGalaxy
-                  ? { background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)" }
-                  : { background: "var(--sl-surface-2)", color: "var(--sl-muted)" }
-              }
-            >
-              {ambientGalaxy ? "ON" : "OFF"}
-            </span>
-          </button>
-
-          <button
             onClick={() => setHealthDrawerOpen(true)}
             className="sl-btn-ghost w-full flex items-center justify-between px-2.5 py-1.5 text-[11px]"
             title="Inspect engine diagnostics, data freshness, and logs"
@@ -472,7 +443,11 @@ export default function App() {
       </aside>
 
       {/* Main Content Stage */}
-      <main className="relative z-10 flex-1 min-w-0 px-5 py-4 max-w-[1600px] w-full mx-auto">
+      <main
+        className={`relative z-10 flex-1 min-w-0 px-5 pb-4 max-w-[1600px] w-full mx-auto ${
+          isDesktopApp ? "pt-7" : "pt-4"
+        }`}
+      >
         {tab === "discover" && (
           <CrateDigger
             onPlay={playAlbum}
@@ -494,6 +469,8 @@ export default function App() {
         {tab === "vault" && (
           <VaultView
             onPlayVault={playVaultAlbum}
+            onEnqueueVault={enqueueVaultAlbum}
+            albumQueue={albumQueue}
             nowPlaying={nowPlaying}
             isPlaying={isPlaying}
             onJumpToGalaxy={jumpToStar}
@@ -558,6 +535,16 @@ export default function App() {
         open={healthDrawerOpen}
         onClose={() => setHealthDrawerOpen(false)}
         onStatusLoaded={s => setSystemStatus(s)}
+      />
+
+      {/* Now-Playing Star & Connections Slide-In Drawer */}
+      <NowPlayingStarDrawer
+        open={starDrawerOpen}
+        onClose={() => setStarDrawerOpen(false)}
+        nowPlaying={nowPlaying}
+        isPlaying={isPlaying}
+        onPlay={playAlbum}
+        onOpenFullStarfield={jumpToStar}
       />
 
       {/* Context-Aware Hi-Fi Audio Bar (30s Previews + Lossless Full-Album Vault Player) */}
@@ -672,13 +659,23 @@ export default function App() {
                       />
                     </div>
                     <button
+                      onClick={() => setStarDrawerOpen(v => !v)}
+                      className="sl-btn-ghost px-2 py-1.5 text-[11px] flex items-center gap-1 shrink-0"
+                      style={starDrawerOpen ? { borderColor: "var(--sl-accent-2-border)", color: "var(--sl-accent-2)" } : undefined}
+                      title="Inspect current star & sonic/scene connections"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--sl-accent-2)" }} />
+                    </button>
+                    <button
                       onClick={() => setTracklistOpen(v => !v)}
                       className="sl-btn-ghost px-2.5 py-1.5 text-[11px] flex items-center gap-1.5 shrink-0"
                       style={tracklistOpen ? { borderColor: "var(--sl-accent-border)", color: "var(--sl-accent)" } : undefined}
-                      title="Show / hide full album tracklist"
+                      title="Show / hide tracklist & Up Next album queue"
                     >
                       <ListMusic className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline sl-mono">{nowPlaying.tracks.length} tracks</span>
+                      <span className="hidden sm:inline sl-mono">
+                        {nowPlaying.tracks.length} trk{albumQueue.length > 0 ? ` · +${albumQueue.length}` : ""}
+                      </span>
                     </button>
                   </div>
                 ) : (
@@ -706,6 +703,14 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+                    <button
+                      onClick={() => setStarDrawerOpen(v => !v)}
+                      className="sl-btn-ghost px-2 py-1.5 text-[11px] flex items-center gap-1 shrink-0"
+                      style={starDrawerOpen ? { borderColor: "var(--sl-accent-2-border)", color: "var(--sl-accent-2)" } : undefined}
+                      title="Inspect current star & sonic/scene connections"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--sl-accent-2)" }} />
+                    </button>
                   </div>
                 )}
               </>
@@ -775,6 +780,52 @@ export default function App() {
                     </button>
                   );
                 })}
+
+                {albumQueue.length > 0 && (
+                  <div className="mt-2 pt-2 border-t sl-divider space-y-1 px-1">
+                    <div className="flex items-center justify-between px-1.5">
+                      <span className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
+                        Up Next ({albumQueue.length} {albumQueue.length === 1 ? "album" : "albums"})
+                      </span>
+                      <button
+                        onClick={clearAlbumQueue}
+                        className="sl-mono text-[10px] sl-muted hover:text-[var(--sl-bad)]"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                    {albumQueue.map(alb => (
+                      <div
+                        key={alb.vault_album_id}
+                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[var(--sl-surface-2)] text-xs"
+                      >
+                        <button
+                          onClick={() => {
+                            removeQueuedAlbum(alb.vault_album_id);
+                            playVaultAlbum(alb, 0);
+                          }}
+                          className="flex items-center gap-2 min-w-0 text-left"
+                          title="Play now"
+                        >
+                          {alb.cover_url && (
+                            <img src={hiResCover(alb.cover_url)} alt="" className="w-7 h-7 sl-sleeve object-cover shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{alb.album}</div>
+                            <div className="text-[10px] sl-muted truncate">{alb.artist}</div>
+                          </div>
+                        </button>
+                        <button
+                          onClick={() => removeQueuedAlbum(alb.vault_album_id)}
+                          className="sl-btn-ghost p-1 shrink-0"
+                          title="Remove from queue"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

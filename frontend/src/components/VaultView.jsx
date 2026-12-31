@@ -17,6 +17,8 @@ import {
   FolderInput,
   ChevronDown,
   ChevronRight,
+  ListPlus,
+  Check,
 } from "lucide-react";
 import CoverFlow from "./CoverFlow.jsx";
 
@@ -45,6 +47,8 @@ function fmtSize(bytes) {
 
 export default function VaultView({
   onPlayVault,
+  onEnqueueVault,
+  albumQueue = [],
   nowPlaying,
   isPlaying,
   onJumpToGalaxy,
@@ -429,7 +433,13 @@ export default function VaultView({
             )}
             renderBottomStrip={alb => {
               const isThisAlbum = playingVaultId === alb.vault_album_id;
+              const isQueued = albumQueue.some(q => q.vault_album_id === alb.vault_album_id);
               const hasPdfBooklet = (alb.extras || []).some(e => e.kind === "pdf");
+              const albGenres = (alb.genres || "")
+                .split(",")
+                .map(g => g.trim().toLowerCase())
+                .filter(Boolean)
+                .slice(0, 3);
               return (
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -452,6 +462,37 @@ export default function VaultView({
                         </>
                       )}
                     </div>
+                    {albGenres.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        {albGenres.map(g => (
+                          <button
+                            key={g}
+                            type="button"
+                            onClick={() => {
+                              setGenreFilter(prev => (prev === g ? "all" : g));
+                              setActiveIdx(0);
+                            }}
+                            className="px-2 py-0.5 rounded-full border text-[10px] capitalize transition"
+                            style={
+                              genreFilter === g
+                                ? {
+                                    background: "var(--sl-accent-soft)",
+                                    borderColor: "var(--sl-accent-border)",
+                                    color: "var(--sl-accent)",
+                                  }
+                                : {
+                                    background: "var(--sl-surface-2)",
+                                    borderColor: "var(--sl-border)",
+                                    color: "var(--sl-muted)",
+                                  }
+                            }
+                            title={`Filter Owned Vault by ${g}`}
+                          >
+                            {g}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap">
@@ -462,6 +503,18 @@ export default function VaultView({
                       {isThisAlbum && isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                       {isThisAlbum && isPlaying ? "Pause Album" : isThisAlbum ? "Resume" : "Play Full Album"}
                     </button>
+                    {onEnqueueVault && (
+                      <button
+                        onClick={() => onEnqueueVault(alb)}
+                        disabled={isQueued}
+                        className="sl-btn-ghost px-2.5 py-1.5 text-xs flex items-center gap-1 disabled:opacity-60"
+                        style={isQueued ? { borderColor: "var(--sl-good-border)", color: "var(--sl-good)" } : undefined}
+                        title={isQueued ? "Already in Up Next album queue" : "Queue full album to play Up Next"}
+                      >
+                        {isQueued ? <Check className="w-3.5 h-3.5" /> : <ListPlus className="w-3.5 h-3.5" />}
+                        {isQueued ? "Queued" : "Up Next"}
+                      </button>
+                    )}
                     {hasPdfBooklet && (
                       <button
                         onClick={() => openBooklets(alb)}
@@ -568,7 +621,29 @@ export default function VaultView({
                           )}
                           <div className="min-w-0">
                             <div className="font-semibold truncate max-w-[280px]">{alb.album}</div>
-                            <div className="text-[11px] sl-muted truncate max-w-[280px]">{alb.artist}</div>
+                            <div className="text-[11px] sl-muted truncate max-w-[280px] flex items-center gap-1.5">
+                              <span className="truncate">{alb.artist}</span>
+                              {(alb.genres || "")
+                                .split(",")
+                                .map(g => g.trim().toLowerCase())
+                                .filter(Boolean)
+                                .slice(0, 2)
+                                .map(g => (
+                                  <button
+                                    key={g}
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      setGenreFilter(prev => (prev === g ? "all" : g));
+                                      setActiveIdx(0);
+                                    }}
+                                    className="px-1.5 py-0 rounded-full border text-[9px] capitalize shrink-0 hover:border-[var(--sl-accent-border)]"
+                                    style={{ borderColor: "var(--sl-border)", background: "var(--sl-surface-2)" }}
+                                  >
+                                    {g}
+                                  </button>
+                                ))}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -601,6 +676,20 @@ export default function VaultView({
                               title="Open PDF booklet"
                             >
                               <BookOpen className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onEnqueueVault && (
+                            <button
+                              onClick={() => onEnqueueVault(alb)}
+                              disabled={albumQueue.some(q => q.vault_album_id === alb.vault_album_id)}
+                              className="sl-btn-ghost px-2 py-1 text-[11px] disabled:opacity-50"
+                              title="Queue full album to play Up Next"
+                            >
+                              {albumQueue.some(q => q.vault_album_id === alb.vault_album_id) ? (
+                                <Check className="w-3.5 h-3.5" style={{ color: "var(--sl-good)" }} />
+                              ) : (
+                                <ListPlus className="w-3.5 h-3.5" />
+                              )}
                             </button>
                           )}
                           <button

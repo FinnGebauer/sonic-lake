@@ -54,6 +54,7 @@ interface PersistedState {
   nowPlaying?: NowPlayingState;
   curTime?: number;
   volume?: number;
+  albumQueue?: VaultAlbum[];
 }
 
 function trackAudioUrl(source: "vault" | "preview", track: PlayerTrack | undefined): string {
@@ -103,7 +104,12 @@ export function useAudioPlayer() {
       ? persistedRef.current.volume
       : 1;
 
+  const initialQueue = Array.isArray(persistedRef.current.albumQueue)
+    ? persistedRef.current.albumQueue
+    : [];
+
   const [nowPlaying, setNowPlaying] = useState<NowPlayingState | null>(initialVault);
+  const [albumQueue, setAlbumQueue] = useState<VaultAlbum[]>(initialQueue);
   const [isPlaying, setIsPlaying] = useState(false);
   const [curTime, setCurTime] = useState<number>(initialVault ? persistedRef.current.curTime || 0 : 0);
   const [durTime, setDurTime] = useState<number>(
@@ -119,6 +125,7 @@ export function useAudioPlayer() {
   const activeIdxRef = useRef<0 | 1>(0);
   const preloadedUrlRef = useRef<string>("");
   const nowPlayingRef = useRef<NowPlayingState | null>(nowPlaying);
+  const albumQueueRef = useRef<VaultAlbum[]>(albumQueue);
   const volumeRef = useRef<number>(volume);
   const curTimeRef = useRef<number>(curTime);
   const durTimeRef = useRef<number>(durTime);
@@ -132,6 +139,7 @@ export function useAudioPlayer() {
   });
 
   nowPlayingRef.current = nowPlaying;
+  albumQueueRef.current = albumQueue;
   volumeRef.current = volume;
   curTimeRef.current = curTime;
   durTimeRef.current = durTime;
@@ -159,15 +167,19 @@ export function useAudioPlayer() {
     return decks[activeIdxRef.current === 0 ? 1 : 0];
   }, [getDecks]);
 
-  const persistNow = useCallback((np: NowPlayingState | null, timeSec: number, vol: number) => {
-    if (np?.source === "vault") {
-      savePersistedState({ nowPlaying: np, curTime: timeSec, volume: vol });
-    } else {
-      const prev = loadPersistedState();
-      savePersistedState({ ...prev, volume: vol });
-    }
-    lastPersistRef.current = Date.now();
-  }, []);
+  const persistNow = useCallback(
+    (np: NowPlayingState | null, timeSec: number, vol: number, queue?: VaultAlbum[]) => {
+      const q = queue ?? albumQueueRef.current;
+      if (np?.source === "vault") {
+        savePersistedState({ nowPlaying: np, curTime: timeSec, volume: vol, albumQueue: q });
+      } else {
+        const prev = loadPersistedState();
+        savePersistedState({ ...prev, volume: vol, albumQueue: q });
+      }
+      lastPersistRef.current = Date.now();
+    },
+    []
+  );
 
   const fireVaultPlayingNow = useCallback((track: PlayerTrack | undefined) => {
     const tid = track?.id != null ? String(track.id) : null;
@@ -185,7 +197,11 @@ export function useAudioPlayer() {
     (source: "vault" | "preview", tracks: PlayerTrack[], idx: number) => {
       const standby = getStandbyDeck();
       const next = tracks[idx + 1];
-      const nextUrl = source === "vault" ? trackAudioUrl(source, next) : "";
+      let nextUrl = source === "vault" ? trackAudioUrl(source, next) : "";
+      // On the final track of a Vault album, pre-buffer Track 1 of the first Up Next album!
+      if (!nextUrl && source === "vault" && albumQueueRef.current.length > 0) {
+        nextUrl = trackAudioUrl("vault", albumQueueRef.current[0]?.tracks?.[0]);
+      }
       if (nextUrl && preloadedUrlRef.current !== nextUrl) {
         standby.pause();
         standby.src = nextUrl;
@@ -307,12 +323,47 @@ export function useAudioPlayer() {
     [getDecks, persistNow]
   );
 
+  const enqueueVaultAlbum = useCallback(
+    (alb: VaultAlbum): boolean => {
+      if (!alb?.tracks?.length) return false;
+      const exists = albumQueueRef.current.some(a => a.vault_album_id === alb.vault_album_id);
+      if (exists) return false;
+      const nextQueue = [...albumQueueRef.current, alb];
+      albumQueueRef.current = nextQueue;
+      setAlbumQueue(nextQueue);
+      persistNow(nowPlayingRef.current, curTimeRef.current, volumeRef.current, nextQueue);
+      // If we're already on the last track of a Vault album, pre-buffer Track 1 of this queued album
+      const np = nowPlayingRef.current;
+      if (np?.source === "vault" && np.idx === np.tracks.length - 1 && nextQueue.length === 1) {
+        preloadNextTrack("vault", np.tracks, np.idx);
+      }
+      return true;
+    },
+    [persistNow, preloadNextTrack]
+  );
+
+  const removeQueuedAlbum = useCallback(
+    (vaultAlbumId: string) => {
+      const nextQueue = albumQueueRef.current.filter(a => a.vault_album_id !== vaultAlbumId);
+      albumQueueRef.current = nextQueue;
+      setAlbumQueue(nextQueue);
+      persistNow(nowPlayingRef.current, curTimeRef.current, volumeRef.current, nextQueue);
+    },
+    [persistNow]
+  );
+
+  const clearAlbumQueue = useCallback(() => {
+    albumQueueRef.current = [];
+    setAlbumQueue([]);
+    persistNow(nowPlayingRef.current, curTimeRef.current, volumeRef.current, []);
+  }, [persistNow]);
+
   const playVaultAlbum = useCallback(
-    (alb: VaultAlbum, trackIdx = 0): boolean => {
+    (alb: VaultAlbum, trackIdx = 0, gapless = false): boolean => {
       if (!alb?.tracks?.length) return false;
       const safeIdx = Math.max(0, Math.min(trackIdx, alb.tracks.length - 1));
       const cur = nowPlayingRef.current;
-      if (cur?.source === "vault" && cur.vault_album_id === alb.vault_album_id && cur.idx === safeIdx) {
+      if (!gapless && cur?.source === "vault" && cur.vault_album_id === alb.vault_album_id && cur.idx === safeIdx) {
         togglePlayPause();
         return true;
       }
@@ -334,7 +385,7 @@ export function useAudioPlayer() {
       setCurTime(0);
       setDurTime(tr.duration_s || 0);
       fireVaultPlayingNow(tr);
-      playUrlOnActive(tr.stream_url, 0, false);
+      playUrlOnActive(tr.stream_url, 0, gapless);
       preloadNextTrack("vault", alb.tracks, safeIdx);
       persistNow(nextState, 0, volumeRef.current);
       return true;
@@ -486,6 +537,12 @@ export function useAudioPlayer() {
         const np = nowPlayingRef.current;
         if (np?.source === "vault" && np.idx + 1 < np.tracks.length) {
           switchTrack(np.idx + 1, true);
+        } else if (np?.source === "vault" && albumQueueRef.current.length > 0) {
+          // Advance seamlessly to the next queued full album
+          const [nextAlbum, ...rest] = albumQueueRef.current;
+          albumQueueRef.current = rest;
+          setAlbumQueue(rest);
+          playVaultAlbum(nextAlbum, 0, true);
         } else {
           setIsPlaying(false);
         }
@@ -535,7 +592,7 @@ export function useAudioPlayer() {
         el.removeEventListener("ended", h.onEnded);
       }
     };
-  }, [getDecks, persistNow, switchTrack]);
+  }, [getDecks, persistNow, playVaultAlbum, switchTrack]);
 
   // macOS Media Keys, Control Center, Lock Screen & AirPods metadata + seek handlers.
   // Only registered once the user actively starts playback in this session (prevents
@@ -587,6 +644,7 @@ export function useAudioPlayer() {
 
   return {
     nowPlaying,
+    albumQueue,
     isPlaying,
     curTime,
     durTime,
@@ -599,5 +657,8 @@ export function useAudioPlayer() {
     playVaultById,
     playAlbum,
     switchTrack,
+    enqueueVaultAlbum,
+    removeQueuedAlbum,
+    clearAlbumQueue,
   };
 }

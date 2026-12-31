@@ -208,6 +208,28 @@ fn unique_dest_path(inbox: &Path, name: &Path) -> PathBuf {
     candidate
 }
 
+fn set_drop_overlay(window: &WebviewWindow, visible: bool) {
+    let js = if visible {
+        r#"(() => {
+            let el = document.getElementById('__sl_drop_overlay');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = '__sl_drop_overlay';
+                el.style.cssText = 'position:fixed;inset:12px;z-index:99998;border-radius:16px;border:2px dashed #D9A441;background:rgba(20,18,16,0.82);backdrop-filter:blur(6px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;pointer-events:none;color:#F3EFE6;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+                el.innerHTML = '<div style="font-size:20px;font-weight:600;color:#D9A441;">Drop to Import into Owned Vault</div><div style="font-size:13px;color:#CFC7BC;">Bandcamp ZIPs, lossless FLACs, or CD rip folders</div>';
+                document.body.appendChild(el);
+            }
+            el.style.display = 'flex';
+        })();"#
+    } else {
+        r#"(() => {
+            const el = document.getElementById('__sl_drop_overlay');
+            if (el) el.style.display = 'none';
+        })();"#
+    };
+    let _ = window.eval(js);
+}
+
 fn handle_vault_drop(window: &WebviewWindow, paths: Vec<PathBuf>) {
     let supported: Vec<PathBuf> = paths
         .into_iter()
@@ -407,8 +429,16 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let win_for_drop = window.clone();
                 window.on_window_event(move |event| {
-                    if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
-                        handle_vault_drop(&win_for_drop, paths.clone());
+                    if let WindowEvent::DragDrop(drop_ev) = event {
+                        match drop_ev {
+                            DragDropEvent::Enter { .. } => set_drop_overlay(&win_for_drop, true),
+                            DragDropEvent::Leave => set_drop_overlay(&win_for_drop, false),
+                            DragDropEvent::Drop { paths, .. } => {
+                                set_drop_overlay(&win_for_drop, false);
+                                handle_vault_drop(&win_for_drop, paths.clone());
+                            }
+                            _ => {}
+                        }
                     }
                 });
 

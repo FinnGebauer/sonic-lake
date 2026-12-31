@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import gc
 import os
 import re
+import threading
 import time
 from typing import Literal
 
@@ -36,7 +38,40 @@ logger = get_logger("discover")
 _CLAP_MODEL = None
 _CLAP_PROC = None
 _CLAP_DEVICE = None
+_CLAP_LOCK = threading.Lock()
+_CLAP_UNLOAD_TIMER: threading.Timer | None = None
+_CLAP_IDLE_TTL_S = 300.0  # Auto-unload ~1.2 GB CLAP weights after 5 min idle
 _PREVIEW_CACHE: dict[int, tuple[float, list[dict]]] = {}
+
+
+def _unload_clap_model() -> None:
+    global _CLAP_MODEL, _CLAP_PROC, _CLAP_DEVICE, _CLAP_UNLOAD_TIMER
+    with _CLAP_LOCK:
+        if _CLAP_MODEL is None and _CLAP_PROC is None:
+            return
+        _CLAP_MODEL = None
+        _CLAP_PROC = None
+        _CLAP_DEVICE = None
+        _CLAP_UNLOAD_TIMER = None
+    gc.collect()
+    try:
+        import torch
+
+        if hasattr(torch, "mps") and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+    logger.info("Unloaded idle CLAP text model from RAM after %.0fs idle", _CLAP_IDLE_TTL_S)
+
+
+def _schedule_clap_unload() -> None:
+    global _CLAP_UNLOAD_TIMER
+    if _CLAP_UNLOAD_TIMER is not None:
+        _CLAP_UNLOAD_TIMER.cancel()
+    t = threading.Timer(_CLAP_IDLE_TTL_S, _unload_clap_model)
+    t.daemon = True
+    t.start()
+    _CLAP_UNLOAD_TIMER = t
 
 
 class TriageReq(BaseModel):
@@ -376,18 +411,20 @@ def api_vibe(req: VibeReq) -> dict:
     # 2. Zero-shot LAION-CLAP text vector (strongest for acoustic descriptions; blended gently with grounded concepts)
     qvec = None
     try:
-        if _CLAP_MODEL is None:
-            _CLAP_DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-            _CLAP_PROC = ClapProcessor.from_pretrained(ranker.MODEL_ID, local_files_only=True)
-            _CLAP_MODEL = ClapModel.from_pretrained(ranker.MODEL_ID, local_files_only=True).to(_CLAP_DEVICE)
-            _CLAP_MODEL.eval()
-        inputs = _CLAP_PROC(text=[req.prompt], return_tensors="pt", padding=True)
-        inputs = {k: v.to(_CLAP_DEVICE) for k, v in inputs.items()}
-        with torch.no_grad():
-            out = _CLAP_MODEL.get_text_features(**inputs)
-            if not isinstance(out, torch.Tensor):
-                out = out.pooler_output
-            qvec = out.detach().cpu().numpy().astype(np.float32)[0]
+        with _CLAP_LOCK:
+            if _CLAP_MODEL is None:
+                _CLAP_DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+                _CLAP_PROC = ClapProcessor.from_pretrained(ranker.MODEL_ID, local_files_only=True)
+                _CLAP_MODEL = ClapModel.from_pretrained(ranker.MODEL_ID, local_files_only=True).to(_CLAP_DEVICE)
+                _CLAP_MODEL.eval()
+            inputs = _CLAP_PROC(text=[req.prompt], return_tensors="pt", padding=True)
+            inputs = {k: v.to(_CLAP_DEVICE) for k, v in inputs.items()}
+            with torch.no_grad():
+                out = _CLAP_MODEL.get_text_features(**inputs)
+                if not isinstance(out, torch.Tensor):
+                    out = out.pooler_output
+                qvec = out.detach().cpu().numpy().astype(np.float32)[0]
+            _schedule_clap_unload()
         qvec /= max(float(np.linalg.norm(qvec)), 1e-8)
     except Exception as exc:
         logger.warning("CLAP text embedding unavailable for vibe search (falling back to metadata): %s", exc)

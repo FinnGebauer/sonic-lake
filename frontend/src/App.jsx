@@ -50,6 +50,7 @@ export default function App() {
   const [galaxyFocusArtist, setGalaxyFocusArtist] = useState(null);
   const [discoverSeed, setDiscoverSeed] = useState(null);
   const [concertFocusQuery, setConcertFocusQuery] = useState("");
+  const [vaultFocusRequest, setVaultFocusRequest] = useState(null);
   const [health, setHealth] = useState(null);
   const [systemStatus, setSystemStatus] = useState(null);
   const [healthDrawerOpen, setHealthDrawerOpen] = useState(false);
@@ -168,6 +169,16 @@ export default function App() {
   function seedDiscover(seed) {
     setDiscoverSeed(seed);
     setTab("discover");
+  }
+
+  function jumpToNowPlaying() {
+    if (nowPlaying?.source === "vault" && nowPlaying.vault_album_id) {
+      setTracklistOpen(false);
+      setTab("vault");
+      setVaultFocusRequest({ id: nowPlaying.vault_album_id, nonce: Date.now() });
+    } else {
+      setTracklistOpen(v => !v);
+    }
   }
 
   async function createSuggestedPlaylist(name) {
@@ -440,6 +451,7 @@ export default function App() {
             isPlaying={isPlaying}
             onJumpToGalaxy={jumpToStar}
             onVaultChanged={refreshMeta}
+            focusAlbumRequest={vaultFocusRequest}
           />
         )}
         {tab === "observatory" && (
@@ -512,9 +524,13 @@ export default function App() {
               <>
                 <button
                   type="button"
-                  onClick={() => setTracklistOpen(v => !v)}
+                  onClick={jumpToNowPlaying}
                   className="flex items-center gap-3 min-w-0 shrink-0 max-w-[340px] text-left rounded px-1.5 py-0.5 -ml-1.5 hover:bg-[var(--sl-surface-2)] transition"
-                  title="Click to toggle full album tracklist"
+                  title={
+                    nowPlaying.source === "vault"
+                      ? "Jump to this album in Owned Vault"
+                      : "Click to toggle tracklist"
+                  }
                 >
                   {nowPlaying.cover && (
                     <img src={hiResCover(nowPlaying.cover)} alt="" className="w-10 h-10 sl-sleeve object-cover border sl-divider shrink-0" />

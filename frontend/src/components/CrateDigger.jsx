@@ -135,7 +135,7 @@ export default function CrateDigger({
     try {
       const qs = new URLSearchParams({
         era: isWild ? "all" : era,
-        pool: isWild ? "out_of_bubble" : "all",
+        pool: isWild ? "out_of_bubble" : "scene_graph",
         brand_new_artists: String(isWild ? true : brandNew),
         top: "24",
       });

@@ -49,12 +49,13 @@ export default function VaultView({
   isPlaying,
   onJumpToGalaxy,
   onVaultChanged,
+  focusAlbumRequest = null,
 }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [rescanning, setRescanning] = useState(false);
   const [viewMode, setViewMode] = useState("coverflow"); // 'coverflow' | 'list'
-  const [fmtFilter, setFmtFilter] = useState("all"); // 'all' | 'flac' | 'mp3' | 'booklets'
+  const [fmtFilter, setFmtFilter] = useState("all"); // 'all' | 'flac' | 'mp3'
   const [sortBy, setSortBy] = useState("artist"); // 'artist' | 'year' | 'plays' | 'recent'
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -62,6 +63,8 @@ export default function VaultView({
   const [bookletAlbum, setBookletAlbum] = useState(null);
   const [activeExtraIdx, setActiveExtraIdx] = useState(0);
   const [toast, setToast] = useState("");
+  const [didInitialSnap, setDidInitialSnap] = useState(false);
+  const [pendingFocusId, setPendingFocusId] = useState(null);
 
   async function loadVault() {
     try {
@@ -101,7 +104,6 @@ export default function VaultView({
     const filtered = raw.filter(a => {
       if (fmtFilter === "flac" && !a.is_lossless) return false;
       if (fmtFilter === "mp3" && a.is_lossless) return false;
-      if (fmtFilter === "booklets" && !(a.booklet_count > 0)) return false;
       if (q && !`${a.artist} ${a.album} ${a.label || ""} ${a.genres || ""}`.toLowerCase().includes(q)) {
         return false;
       }
@@ -119,6 +121,45 @@ export default function VaultView({
     }
     return sorted;
   }, [data, fmtFilter, sortBy, query]);
+
+  // Snap to currently playing Vault album on initial Vault open (instead of alphabetical #1)
+  useEffect(() => {
+    if (didInitialSnap || !albums.length) return;
+    if (nowPlaying?.source === "vault" && nowPlaying.vault_album_id) {
+      const idx = albums.findIndex(a => a.vault_album_id === nowPlaying.vault_album_id);
+      if (idx >= 0) {
+        setActiveIdx(idx);
+        setExpandedListId(nowPlaying.vault_album_id);
+      }
+    }
+    setDidInitialSnap(true);
+  }, [albums, didInitialSnap, nowPlaying]);
+
+  // Handle explicit "Jump to playing album" clicks from the bottom audio bar
+  useEffect(() => {
+    if (!focusAlbumRequest?.id) return;
+    const idx = albums.findIndex(a => a.vault_album_id === focusAlbumRequest.id);
+    if (idx >= 0) {
+      setActiveIdx(idx);
+      setExpandedListId(focusAlbumRequest.id);
+      setPendingFocusId(null);
+    } else if (data?.albums?.some(a => a.vault_album_id === focusAlbumRequest.id)) {
+      // Clear active filters so the target album becomes visible, then snap on next render
+      setFmtFilter("all");
+      setQuery("");
+      setPendingFocusId(focusAlbumRequest.id);
+    }
+  }, [focusAlbumRequest]);
+
+  useEffect(() => {
+    if (!pendingFocusId || !albums.length) return;
+    const idx = albums.findIndex(a => a.vault_album_id === pendingFocusId);
+    if (idx >= 0) {
+      setActiveIdx(idx);
+      setExpandedListId(pendingFocusId);
+      setPendingFocusId(null);
+    }
+  }, [pendingFocusId, albums]);
 
   useEffect(() => {
     if (activeIdx >= albums.length) setActiveIdx(0);
@@ -153,7 +194,7 @@ export default function VaultView({
         <HardDrive className="w-8 h-8 mx-auto sl-muted" />
         <div className="sl-display text-lg">Your Owned Vault is empty</div>
         <p className="text-xs sl-muted max-w-md mx-auto">
-          Drop Bandcamp FLAC ZIPs or XLD CD rips into <code className="sl-mono">~/Music/Vault/_inbox</code> and they will appear here automatically.
+          Drag &amp; drop Bandcamp ZIPs or CD rip folders anywhere onto Sonic Lake to import them automatically.
         </p>
         <button onClick={handleRescan} disabled={rescanning} className="sl-btn-accent px-4 py-1.5 text-xs">
           {rescanning ? "Scanning..." : "Rescan ~/Music/Vault"}
@@ -185,7 +226,7 @@ export default function VaultView({
           <div className="flex flex-wrap items-center gap-3 text-[11px] sl-muted">
             <span className="flex items-center gap-1">
               <FolderInput className="w-3 h-3 opacity-75" />
-              Drop Bandcamp ZIPs or CD rips into <code className="sl-mono text-[10px]">~/Music/Vault/_inbox</code>
+              Drag &amp; drop Bandcamp ZIPs or album folders anywhere onto this window to import
             </span>
             {summary?.listenbrainz_scrobble_ready && (
               <span className="sl-mono text-[10px] flex items-center gap-1" style={{ color: "var(--sl-good)" }}>
@@ -244,7 +285,6 @@ export default function VaultView({
               ["all", `All (${data.albums.length})`],
               ["flac", `FLAC (${summary?.lossless_count || 0})`],
               ["mp3", `MP3 (${summary?.lossy_count || 0})`],
-              ["booklets", "Booklets / Scans"],
             ].map(([k, lbl]) => (
               <button
                 key={k}
@@ -311,45 +351,26 @@ export default function VaultView({
             playingKey={playingVaultId}
             getKey={alb => alb.vault_album_id}
             renderCornerBadge={alb => (
-              <>
-                <span
-                  className="sl-mono text-[10px] font-semibold px-2 py-0.5 rounded shadow"
-                  style={
-                    alb.is_lossless
-                      ? { background: "rgba(217,164,65,0.92)", color: "#14110F" }
-                      : { background: "rgba(20,17,15,0.86)", color: "#CFC7BC", border: "1px solid var(--sl-border-strong)" }
-                  }
-                >
-                  {alb.format_badge}
-                </span>
-                {alb.booklet_count > 0 && (
-                  <span
-                    className="sl-mono text-[10px] px-1.5 py-0.5 rounded shadow"
-                    style={{ background: "rgba(20,17,15,0.86)", color: "var(--sl-info)", border: "1px solid var(--sl-info-border)" }}
-                  >
-                    +{alb.booklet_count} scans
-                  </span>
-                )}
-              </>
+              <span
+                className="sl-mono text-[10px] font-semibold px-2 py-0.5 rounded shadow"
+                style={
+                  alb.is_lossless
+                    ? { background: "rgba(217,164,65,0.92)", color: "#14110F" }
+                    : { background: "rgba(20,17,15,0.86)", color: "#CFC7BC", border: "1px solid var(--sl-border-strong)" }
+                }
+              >
+                {alb.format_badge}
+              </span>
             )}
             renderBottomStrip={alb => {
               const isThisAlbum = playingVaultId === alb.vault_album_id;
+              const hasPdfBooklet = (alb.extras || []).some(e => e.kind === "pdf");
               return (
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="sl-display text-base font-semibold truncate">{alb.album}</span>
                       {alb.year && <span className="sl-mono text-xs sl-muted">({alb.year})</span>}
-                      <span
-                        className="sl-mono text-[10px] px-1.5 py-0.5 rounded"
-                        style={
-                          alb.is_lossless
-                            ? { background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)", border: "1px solid var(--sl-accent-2-border)" }
-                            : { background: "var(--sl-surface-2)", color: "var(--sl-muted)", border: "1px solid var(--sl-border)" }
-                        }
-                      >
-                        {alb.format_badge}
-                      </span>
                     </div>
                     <div className="text-xs sl-text-soft flex flex-wrap items-center gap-2 mt-0.5">
                       <span className="font-medium">{alb.artist}</span>
@@ -376,14 +397,14 @@ export default function VaultView({
                       {isThisAlbum && isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                       {isThisAlbum && isPlaying ? "Pause Album" : isThisAlbum ? "Resume" : "Play Full Album"}
                     </button>
-                    {alb.extras?.length > 0 && (
+                    {hasPdfBooklet && (
                       <button
                         onClick={() => openBooklets(alb)}
                         className="sl-btn-ghost px-3 py-1.5 text-xs flex items-center gap-1.5"
-                        title="View cover art, jacket scans, and PDF booklets"
+                        title="Open PDF booklet"
                       >
                         <BookOpen className="w-3.5 h-3.5" style={{ color: "var(--sl-info)" }} />
-                        Art & Booklet ({alb.extras.length})
+                        Booklet
                       </button>
                     )}
                     {alb.has_clap && onJumpToGalaxy && (
@@ -406,10 +427,10 @@ export default function VaultView({
             <div className="sl-panel p-4">
               <div className="flex items-center justify-between mb-2.5">
                 <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
-                  Tracklist · {activeAlbum.artist} — {activeAlbum.album}
+                  Tracklist
                 </div>
-                <div className="sl-mono text-[10px] sl-muted truncate max-w-md" title={activeAlbum.folder_rel}>
-                  {activeAlbum.folder_rel}
+                <div className="sl-mono text-[10px] sl-muted">
+                  {activeAlbum.track_count} tracks · {fmtAlbumDur(activeAlbum.total_duration_s)}
                 </div>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
@@ -508,11 +529,11 @@ export default function VaultView({
                       </td>
                       <td className="py-2 pr-4 pl-2 text-right" onClick={e => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1.5">
-                          {alb.extras?.length > 0 && (
+                          {(alb.extras || []).some(e => e.kind === "pdf") && (
                             <button
                               onClick={() => openBooklets(alb)}
                               className="sl-btn-ghost px-2 py-1 text-[11px]"
-                              title="Open artwork & PDF booklets"
+                              title="Open PDF booklet"
                             >
                               <BookOpen className="w-3.5 h-3.5" />
                             </button>

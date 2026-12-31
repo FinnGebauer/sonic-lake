@@ -266,6 +266,16 @@ fn open_in_macos(target: &str) {
     let _ = Command::new("open").arg(target).spawn();
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http(s) URLs may be opened externally".to_string());
+    }
+    open_in_macos(trimmed);
+    Ok(())
+}
+
 fn build_macos_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let app_submenu = SubmenuBuilder::new(app, "Sonic Lake")
         .about(None)
@@ -348,6 +358,7 @@ pub fn run() {
     let supervisor_for_exit = supervisor.clone();
 
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![open_external_url])
         .setup(move |app| {
             let menu = build_macos_menu(app)?;
             app.set_menu(menu)?;

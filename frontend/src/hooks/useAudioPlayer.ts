@@ -111,6 +111,8 @@ export function useAudioPlayer() {
   );
   const [volume, setVolumeState] = useState<number>(initialVolume);
   const [scrobbledTrackId, setScrobbledTrackId] = useState<string | null>(null);
+  // Only claim macOS MediaSession after the user actively plays in this session
+  const [sessionActivated, setSessionActivated] = useState(false);
 
   // Persistent dual audio decks (never unmounted on tab switches!)
   const decksRef = useRef<[HTMLAudioElement, HTMLAudioElement] | null>(null);
@@ -121,6 +123,8 @@ export function useAudioPlayer() {
   const curTimeRef = useRef<number>(curTime);
   const durTimeRef = useRef<number>(durTime);
   const lastPersistRef = useRef<number>(0);
+  const lastHiddenAtRef = useRef<number>(0);
+  const suppressMediaPlayUntilRef = useRef<number>(0);
   const scrobbleRef = useRef<{ trackId: string | null; startedAt: number; scrobbled: boolean }>({
     trackId: null,
     startedAt: 0,
@@ -200,6 +204,7 @@ export function useAudioPlayer() {
   const playUrlOnActive = useCallback(
     (url: string, startAt = 0, usePreloadedIfMatching = false) => {
       if (!url) return;
+      setSessionActivated(true);
       const decks = getDecks();
       const active = decks[activeIdxRef.current];
       const standby = decks[activeIdxRef.current === 0 ? 1 : 0];
@@ -268,6 +273,7 @@ export function useAudioPlayer() {
       return;
     }
     if (active.paused) {
+      setSessionActivated(true);
       active.play().catch(() => {});
     } else {
       active.pause();
@@ -507,10 +513,20 @@ export function useAudioPlayer() {
       const a = decks[activeIdxRef.current];
       persistNow(nowPlayingRef.current, a.currentTime || curTimeRef.current, volumeRef.current);
     };
+    // Guard against macOS wake/unlock + AirPods reconnect firing phantom MediaSession "play"
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        lastHiddenAtRef.current = Date.now();
+      } else if (lastHiddenAtRef.current > 0 && Date.now() - lastHiddenAtRef.current > 15000) {
+        suppressMediaPlayUntilRef.current = Date.now() + 3500;
+      }
+    };
     window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       for (const [el, h] of pairs) {
         el.removeEventListener("play", h.onPlay);
         el.removeEventListener("pause", h.onPause);
@@ -521,9 +537,11 @@ export function useAudioPlayer() {
     };
   }, [getDecks, persistNow, switchTrack]);
 
-  // macOS Media Keys, Control Center, Lock Screen & AirPods metadata + seek handlers
+  // macOS Media Keys, Control Center, Lock Screen & AirPods metadata + seek handlers.
+  // Only registered once the user actively starts playback in this session (prevents
+  // restored paused sessions from hijacking Bluetooth/unlock resume events).
   useEffect(() => {
-    if (!("mediaSession" in navigator) || !nowPlaying) return;
+    if (!("mediaSession" in navigator) || !nowPlaying || !sessionActivated) return;
     const tr = nowPlaying.tracks[nowPlaying.idx];
     const artUrl = nowPlaying.cover
       ? nowPlaying.cover.startsWith("http")
@@ -537,7 +555,13 @@ export function useAudioPlayer() {
         album: nowPlaying.album || "",
         artwork: artUrl ? [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }] : [],
       });
-      navigator.mediaSession.setActionHandler("play", () => togglePlayPause());
+      navigator.mediaSession.setActionHandler("play", () => {
+        // Ignore stale macOS wake/AirPods reconnect play triggers right after unlock
+        if (getActiveDeck().paused && Date.now() < suppressMediaPlayUntilRef.current) {
+          return;
+        }
+        togglePlayPause();
+      });
       navigator.mediaSession.setActionHandler("pause", () => getActiveDeck().pause());
       navigator.mediaSession.setActionHandler(
         "previoustrack",
@@ -559,7 +583,7 @@ export function useAudioPlayer() {
     } catch {
       // some browsers omit optional MediaSession actions
     }
-  }, [getActiveDeck, nowPlaying, seekTo, switchTrack, togglePlayPause]);
+  }, [getActiveDeck, nowPlaying, seekTo, sessionActivated, switchTrack, togglePlayPause]);
 
   return {
     nowPlaying,

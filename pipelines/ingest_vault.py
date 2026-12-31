@@ -17,9 +17,12 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 
 import pyarrow as pa
@@ -47,6 +50,413 @@ LOSSLESS_EXTS = {".flac", ".wav", ".aiff", ".aif"}
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 COVER_PRIORITY = ("cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png")
+
+# Strict canonical genre taxonomy (~20 buckets) to prevent tag explosion from messy ID3/Vorbis tags.
+_JUNK_GENRES = frozenset({
+    "trop rock", "other", "unknown", "misc", "miscellaneous", "none", "n/a", "na",
+    "general", "genre", "music", "various", "podcast", "audiobook", "speech",
+    "soundtrack", "ost", "books & spoken", "unclassifiable", "seen live",
+    "favorites", "favourites", "usa", "uk", "american", "british", "english",
+    "german", "danish", "canadian", "swedish", "australian", "french", "japanese",
+    "album", "lp", "ep", "vinyl", "cd", "flac", "mp3", "compilation", "live",
+})
+
+_GENRE_EXACT_MAP: dict[str, str] = {
+    # Indie
+    "indie": "indie",
+    "indie rock": "indie",
+    "indie-rock": "indie",
+    "indierock": "indie",
+    "indie pop": "indie",
+    "indie-pop": "indie",
+    "indie pop/rock": "indie",
+    "indie punk": "indie",
+    "jangle pop": "indie",
+    "britpop": "indie",
+    "slacker rock": "indie",
+    "lo-fi": "indie",
+    "lofi": "indie",
+    "lo-fi indie": "indie",
+    "garage rock": "indie",
+    "chamber pop": "indie",
+    "baroque pop": "indie",
+    "art rock": "indie",
+    "college rock": "indie",
+    "twee pop": "indie",
+    # Alternative
+    "alternative": "alternative",
+    "alt rock": "alternative",
+    "alt-rock": "alternative",
+    "alt. rock": "alternative",
+    "alternative rock": "alternative",
+    "alternative/indie": "alternative",
+    "alternative & punk": "alternative",
+    "grunge": "alternative",
+    # Rock
+    "rock": "rock",
+    "pop rock": "rock",
+    "pop/rock": "rock",
+    "rock & roll": "rock",
+    "rock and roll": "rock",
+    "classic rock": "rock",
+    "hard rock": "rock",
+    "psychedelic": "rock",
+    "psychedelic rock": "rock",
+    "psych rock": "rock",
+    "neo-psychedelic": "rock",
+    "neo-psychedelia": "rock",
+    "progressive rock": "rock",
+    "prog rock": "rock",
+    "krautrock": "rock",
+    "stoner rock": "rock",
+    "blues rock": "rock",
+    "southern rock": "rock",
+    "heartland rock": "rock",
+    "garage": "rock",
+    # Post-hardcore / Screamo
+    "post-hardcore": "post-hardcore",
+    "post hardcore": "post-hardcore",
+    "posthardcore": "post-hardcore",
+    "melodic hardcore": "post-hardcore",
+    "screamo": "post-hardcore",
+    "skramz": "post-hardcore",
+    "emoviolence": "post-hardcore",
+    # Emo
+    "emo": "emo",
+    "midwest emo": "emo",
+    "emo revival": "emo",
+    "emo pop": "emo",
+    "indie emo": "emo",
+    # Hardcore
+    "hardcore": "hardcore",
+    "hardcore punk": "hardcore",
+    "hc": "hardcore",
+    "mathcore": "hardcore",
+    "metalcore": "hardcore",
+    "metallic hardcore": "hardcore",
+    "grindcore": "hardcore",
+    "powerviolence": "hardcore",
+    "beatdown": "hardcore",
+    "youth crew": "hardcore",
+    "crossover": "hardcore",
+    # Punk
+    "punk": "punk",
+    "punk rock": "punk",
+    "pop punk": "punk",
+    "pop-punk": "punk",
+    "skate punk": "punk",
+    "garage punk": "punk",
+    "folk punk": "punk",
+    "anarcho-punk": "punk",
+    "crust punk": "punk",
+    "ska punk": "punk",
+    # Post-punk
+    "post-punk": "post-punk",
+    "post punk": "post-punk",
+    "postpunk": "post-punk",
+    "new wave": "post-punk",
+    "darkwave": "post-punk",
+    "coldwave": "post-punk",
+    "goth rock": "post-punk",
+    "gothic rock": "post-punk",
+    "no wave": "post-punk",
+    "synth-punk": "post-punk",
+    # Shoegaze / Dream pop / Slowcore
+    "shoegaze": "shoegaze",
+    "dream pop": "shoegaze",
+    "dreampop": "shoegaze",
+    "dream-pop": "shoegaze",
+    "slowcore": "shoegaze",
+    "sadcore": "shoegaze",
+    "blackgaze": "shoegaze",
+    "blackened shoegaze": "shoegaze",
+    "nu-gaze": "shoegaze",
+    "noise pop": "shoegaze",
+    "ethereal wave": "shoegaze",
+    # Post-rock / Math rock
+    "post-rock": "post-rock",
+    "post rock": "post-rock",
+    "postrock": "post-rock",
+    "math rock": "post-rock",
+    "math-rock": "post-rock",
+    "instrumental rock": "post-rock",
+    # Noise rock
+    "noise rock": "noise rock",
+    "noise-rock": "noise rock",
+    "noise": "noise rock",
+    "experimental rock": "noise rock",
+    "experimental": "noise rock",
+    "industrial": "noise rock",
+    "avant-garde": "noise rock",
+    # Metal
+    "metal": "metal",
+    "heavy metal": "metal",
+    "black metal": "metal",
+    "atmospheric black metal": "metal",
+    "doom metal": "metal",
+    "doom": "metal",
+    "sludge metal": "metal",
+    "sludge": "metal",
+    "post-metal": "metal",
+    "post metal": "metal",
+    "death metal": "metal",
+    "thrash metal": "metal",
+    "progressive metal": "metal",
+    "stoner metal": "metal",
+    # Folk / Singer-songwriter / Country
+    "folk": "folk",
+    "indie folk": "folk",
+    "indie-folk": "folk",
+    "folk rock": "folk",
+    "folk-rock": "folk",
+    "ambient folk": "folk",
+    "chamber folk": "folk",
+    "neofolk": "folk",
+    "singer-songwriter": "folk",
+    "singer/songwriter": "folk",
+    "acoustic": "folk",
+    "americana": "folk",
+    "country": "folk",
+    "alt-country": "folk",
+    "alt country": "folk",
+    "southern gothic": "folk",
+    "bluegrass": "folk",
+    # Pop
+    "pop": "pop",
+    "art pop": "pop",
+    "power pop": "pop",
+    "synthpop": "pop",
+    "synth-pop": "pop",
+    "electropop": "pop",
+    "bedroom pop": "pop",
+    "hyperpop": "pop",
+    "dance-pop": "pop",
+    "europop": "pop",
+    "k-pop": "pop",
+    "j-pop": "pop",
+    # Electronic
+    "electronic": "electronic",
+    "electronica": "electronic",
+    "electro": "electronic",
+    "house": "electronic",
+    "deep house": "electronic",
+    "tech house": "electronic",
+    "dance": "electronic",
+    "dance & house": "electronic",
+    "edm": "electronic",
+    "techno": "electronic",
+    "ambient": "electronic",
+    "ambient electronic": "electronic",
+    "idm": "electronic",
+    "downtempo": "electronic",
+    "trip-hop": "electronic",
+    "trip hop": "electronic",
+    "drum & bass": "electronic",
+    "drum and bass": "electronic",
+    "dnb": "electronic",
+    "dubstep": "electronic",
+    "uk garage": "electronic",
+    "breakbeat": "electronic",
+    "trance": "electronic",
+    "synthwave": "electronic",
+    "chillwave": "electronic",
+    "vaporwave": "electronic",
+    "minimal": "electronic",
+    "glitch": "electronic",
+    # Hip-Hop
+    "hip-hop": "hip-hop",
+    "hip hop": "hip-hop",
+    "hip.hop": "hip-hop",
+    "hiphop": "hip-hop",
+    "rap": "hip-hop",
+    "rap & hip-hop": "hip-hop",
+    "hip-hop/rap": "hip-hop",
+    "hip hop/rap": "hip-hop",
+    "rap/hip-hop": "hip-hop",
+    "trap": "hip-hop",
+    "boom bap": "hip-hop",
+    "grime": "hip-hop",
+    "alternative hip-hop": "hip-hop",
+    "underground hip-hop": "hip-hop",
+    "experimental hip-hop": "hip-hop",
+    "abstract hip hop": "hip-hop",
+    # R&B / Soul / Funk
+    "r&b": "r&b",
+    "rnb": "r&b",
+    "r&b/soul": "r&b",
+    "soul": "r&b",
+    "neo-soul": "r&b",
+    "neo soul": "r&b",
+    "funk": "r&b",
+    "motown": "r&b",
+    "contemporary r&b": "r&b",
+    "alternative r&b": "r&b",
+    # Jazz / Blues
+    "jazz": "jazz",
+    "nu jazz": "jazz",
+    "spiritual jazz": "jazz",
+    "free jazz": "jazz",
+    "acid jazz": "jazz",
+    "jazz fusion": "jazz",
+    "fusion": "jazz",
+    "bossa nova": "jazz",
+    "swing": "jazz",
+    "bebop": "jazz",
+    "blues": "jazz",
+    "rhythm & blues": "jazz",
+    # Classical
+    "classical": "classical",
+    "modern classical": "classical",
+    "contemporary classical": "classical",
+    "neo-classical": "classical",
+    "neoclassical": "classical",
+    "chamber music": "classical",
+    "orchestral": "classical",
+    "minimalism": "classical",
+    "piano": "classical",
+    # Reggae / Dub / Ska
+    "reggae": "reggae",
+    "dub": "reggae",
+    "ska": "reggae",
+    "rocksteady": "reggae",
+    "dancehall": "reggae",
+}
+
+_GENRE_SUBSTRING_RULES: tuple[tuple[str, str], ...] = (
+    ("post-hardcore", "post-hardcore"),
+    ("post hardcore", "post-hardcore"),
+    ("screamo", "post-hardcore"),
+    ("shoegaze", "shoegaze"),
+    ("blackgaze", "shoegaze"),
+    ("dream pop", "shoegaze"),
+    ("slowcore", "shoegaze"),
+    ("post-punk", "post-punk"),
+    ("post punk", "post-punk"),
+    ("post-rock", "post-rock"),
+    ("post rock", "post-rock"),
+    ("math rock", "post-rock"),
+    ("noise rock", "noise rock"),
+    ("hip-hop", "hip-hop"),
+    ("hip hop", "hip-hop"),
+    ("hip.hop", "hip-hop"),
+    ("hiphop", "hip-hop"),
+    ("rap", "hip-hop"),
+    ("hardcore", "hardcore"),
+    ("mathcore", "hardcore"),
+    ("metalcore", "hardcore"),
+    ("metal", "metal"),
+    ("punk", "punk"),
+    ("emo", "emo"),
+    ("indie folk", "folk"),
+    ("folk", "folk"),
+    ("singer-songwriter", "folk"),
+    ("country", "folk"),
+    ("americana", "folk"),
+    ("indie", "indie"),
+    ("electronic", "electronic"),
+    ("techno", "electronic"),
+    ("house", "electronic"),
+    ("ambient", "electronic"),
+    ("dance", "electronic"),
+    ("r&b", "r&b"),
+    ("soul", "r&b"),
+    ("funk", "r&b"),
+    ("jazz", "jazz"),
+    ("blues", "jazz"),
+    ("classical", "classical"),
+    ("reggae", "reggae"),
+    ("alternative", "alternative"),
+    ("alt rock", "alternative"),
+    ("pop", "pop"),
+    ("rock", "rock"),
+)
+
+_ID3_NUM_RE = re.compile(r"^\(?\d+\)?$")
+_GENRE_SPLIT_RE = re.compile(r"[,;/|]+")
+
+
+def _map_single_genre(raw: str) -> str | None:
+    s = re.sub(r"\s+", " ", (raw or "").strip()).lower()
+    if not s or len(s) < 2 or _ID3_NUM_RE.match(s) or s in _JUNK_GENRES:
+        return None
+    if s in _GENRE_EXACT_MAP:
+        return _GENRE_EXACT_MAP[s]
+    # Also handle leading ID3 numeric prefix like "(17)Rock"
+    s_stripped = re.sub(r"^\(\d+\)\s*", "", s).strip()
+    if not s_stripped or s_stripped in _JUNK_GENRES:
+        return None
+    if s_stripped in _GENRE_EXACT_MAP:
+        return _GENRE_EXACT_MAP[s_stripped]
+    for needle, canon in _GENRE_SUBSTRING_RULES:
+        if needle in s_stripped:
+            return canon
+    return None
+
+
+def normalize_genres(raw_values: str | Iterable[str] | None, max_tags: int = 2) -> str:
+    """Normalize raw genre strings (ID3/Vorbis/MusicDB) into <= max_tags clean canonical buckets."""
+    if not raw_values:
+        return ""
+    items = [raw_values] if isinstance(raw_values, str) else list(raw_values)
+    counts: Counter[str] = Counter()
+    order: list[str] = []
+
+    for item in items:
+        if not item:
+            continue
+        raw = str(item).strip()
+        if not raw:
+            continue
+        # Check full string first (protects "R&B", "Dance & House", "Rap & Hip-Hop", "Indie Pop/Rock")
+        whole = _map_single_genre(raw)
+        parts = _GENRE_SPLIT_RE.split(raw)
+        if len(parts) == 1:
+            if whole:
+                if whole not in counts:
+                    order.append(whole)
+                counts[whole] += 1
+            continue
+        for part in parts:
+            mapped = _map_single_genre(part)
+            if mapped:
+                if mapped not in counts:
+                    order.append(mapped)
+                counts[mapped] += 1
+
+    if not counts:
+        return ""
+    # Prefer most frequent canonical genre across tracks/sources, preserving first-seen order on ties
+    ranked = sorted(order, key=lambda g: (-counts[g], order.index(g)))
+    return ", ".join(ranked[:max_tags])
+
+
+def _probe_track_genre(path: Path) -> str:
+    """Lightweight single-track ffprobe reading only embedded genre tags (used for fast Parquet migration)."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format_tags=genre:stream_tags=genre",
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        data = json.loads(res.stdout)
+    except Exception:
+        return ""
+    raw_tags: list[str] = []
+    fmt_tags = (data.get("format") or {}).get("tags") or {}
+    for k, v in fmt_tags.items():
+        if k.lower() == "genre" and v:
+            raw_tags.append(str(v).strip())
+    for st in data.get("streams") or []:
+        for k, v in (st.get("tags") or {}).items():
+            if k.lower() == "genre" and v:
+                raw_tags.append(str(v).strip())
+    return normalize_genres(raw_tags)
 
 
 def short_id(rel_path: str) -> str:
@@ -151,6 +561,7 @@ def scan_album_dir(album_dir: Path, library_root: Path) -> tuple[dict, list[dict
         "artist": album_artist,
         "album": album,
         "year": year_int,
+        "genre": normalize_genres([t.genre for t in tracks if t.genre]),
         "folder_rel": folder_rel,
         "folder_abs": str(album_dir),
         "track_count": len(tracks),
@@ -204,7 +615,57 @@ def scan_album_dir(album_dir: Path, library_root: Path) -> tuple[dict, list[dict
     return album_row, track_rows
 
 
-def ingest_vault(vault_root: Path, workers: int = 6) -> tuple[int, int]:
+def _load_existing_cache() -> tuple[dict[str, dict], dict[str, list[dict]]]:
+    """Load existing Bronze Parquet rows keyed for incremental directory reuse."""
+    if not (ALBUMS_PARQUET.exists() and TRACKS_PARQUET.exists()):
+        return {}, {}
+    try:
+        alb_rows = pq.read_table(ALBUMS_PARQUET).to_pylist()
+        trk_rows = pq.read_table(TRACKS_PARQUET).to_pylist()
+    except Exception:
+        return {}, {}
+    cached_albums = {r["folder_rel"]: r for r in alb_rows if r.get("folder_rel")}
+    cached_tracks: dict[str, list[dict]] = {}
+    for tr in trk_rows:
+        aid = tr.get("vault_album_id")
+        if aid:
+            cached_tracks.setdefault(aid, []).append(tr)
+    return cached_albums, cached_tracks
+
+
+def _dir_matches_cache(
+    album_dir: Path,
+    library_root: Path,
+    prev_alb: dict,
+    prev_trks: list[dict],
+) -> bool:
+    """True when an album folder's audio & extra files are unchanged since the last scan."""
+    try:
+        audio_files, extra_files = collect_folder_files(album_dir, recursive=False)
+        if len(audio_files) != len(prev_trks):
+            return False
+        curr_audio_sig = sorted(
+            (str(p.relative_to(library_root)), st.st_size, int(st.st_mtime))
+            for p in audio_files
+            for st in (p.stat(),)
+        )
+        prev_audio_sig = sorted(
+            (t["file_rel"], int(t["size_bytes"]), int(t["mtime"]))
+            for t in prev_trks
+        )
+        if curr_audio_sig != prev_audio_sig:
+            return False
+        curr_extra_sig = sorted((p.name, p.stat().st_size) for p in extra_files)
+        prev_extra_sig = sorted(
+            (e["name"], int(e["size_bytes"]))
+            for e in json.loads(prev_alb.get("extras_json") or "[]")
+        )
+        return curr_extra_sig == prev_extra_sig
+    except OSError:
+        return False
+
+
+def ingest_vault(vault_root: Path, workers: int = 6, full: bool = False) -> tuple[int, int]:
     library_root = vault_root / "Library"
     BRONZE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -216,17 +677,44 @@ def ingest_vault(vault_root: Path, workers: int = 6) -> tuple[int, int]:
                 album_dirs.append(Path(root))
     album_dirs.sort()
 
+    cached_albums, cached_tracks = ({}, {}) if full else _load_existing_cache()
+
     album_rows: list[dict] = []
     track_rows: list[dict] = []
+    dirs_to_scan: list[Path] = []
+    rows_needing_genre: list[tuple[dict, Path]] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(scan_album_dir, d, library_root) for d in album_dirs]
-        for fut in futs:
-            res = fut.result()
-            if res is not None:
-                arow, trows = res
-                album_rows.append(arow)
-                track_rows.extend(trows)
+    for d in album_dirs:
+        folder_rel = str(d.relative_to(library_root))
+        prev_alb = cached_albums.get(folder_rel)
+        if prev_alb is not None:
+            prev_trks = cached_tracks.get(prev_alb["vault_album_id"], [])
+            if _dir_matches_cache(d, library_root, prev_alb, prev_trks):
+                if "genre" not in prev_alb or prev_alb["genre"] is None:
+                    prev_alb = dict(prev_alb)
+                    prev_alb["genre"] = ""
+                    if prev_trks:
+                        rows_needing_genre.append((prev_alb, Path(prev_trks[0]["file_abs"])))
+                album_rows.append(prev_alb)
+                track_rows.extend(prev_trks)
+                continue
+        dirs_to_scan.append(d)
+
+    if rows_needing_genre:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_probe_track_genre, p): row for row, p in rows_needing_genre}
+            for fut in concurrent.futures.as_completed(futs):
+                futs[fut]["genre"] = fut.result()
+
+    if dirs_to_scan:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(scan_album_dir, d, library_root) for d in dirs_to_scan]
+            for fut in futs:
+                res = fut.result()
+                if res is not None:
+                    arow, trows = res
+                    album_rows.append(arow)
+                    track_rows.extend(trows)
 
     album_rows.sort(key=lambda r: (r["artist"].lower(), r["year"] or 0, r["album"].lower()))
     track_rows.sort(key=lambda r: (r["vault_album_id"], r["disc_num"], r["track_num"]))
@@ -240,6 +728,7 @@ def ingest_vault(vault_root: Path, workers: int = 6) -> tuple[int, int]:
             ("artist", pa.string()),
             ("album", pa.string()),
             ("year", pa.int32()),
+            ("genre", pa.string()),
             ("folder_rel", pa.string()),
             ("folder_abs", pa.string()),
             ("track_count", pa.int32()),
@@ -300,10 +789,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Index ~/Music/Vault/Library into Bronze Parquet")
     parser.add_argument("--vault", type=Path, default=Path.home() / "Music" / "Vault")
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--full", action="store_true", help="Force full ffprobe rescan of every album (ignore Parquet cache)")
     args = parser.parse_args()
 
     t0 = time.time()
-    n_alb, n_trk = ingest_vault(args.vault.expanduser(), workers=args.workers)
+    n_alb, n_trk = ingest_vault(args.vault.expanduser(), workers=args.workers, full=args.full)
     dt = time.time() - t0
     print(f"Indexed {n_alb} albums ({n_trk} tracks) from {args.vault} -> {ALBUMS_PARQUET.name} in {dt:.1f}s")
     return 0

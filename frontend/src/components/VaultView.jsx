@@ -45,6 +45,21 @@ function fmtSize(bytes) {
   return `${((bytes || 0) / (1024 ** 2)).toFixed(0)} MB`;
 }
 
+function groupTracksByDisc(tracks = []) {
+  const groups = [];
+  const byDisc = new Map();
+  tracks.forEach((tr, idx) => {
+    const disc = tr.disc_num || 1;
+    if (!byDisc.has(disc)) {
+      const bucket = { disc, items: [] };
+      byDisc.set(disc, bucket);
+      groups.push(bucket);
+    }
+    byDisc.get(disc).items.push({ tr, idx });
+  });
+  return groups;
+}
+
 export default function VaultView({
   onPlayVault,
   onEnqueueVault,
@@ -118,7 +133,7 @@ export default function VaultView({
     return [...counts.entries()]
       .filter(([, n]) => n >= 2)
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 14);
+      .slice(0, 10);
   }, [data]);
 
   const albums = useMemo(() => {
@@ -439,7 +454,7 @@ export default function VaultView({
                 .split(",")
                 .map(g => g.trim().toLowerCase())
                 .filter(Boolean)
-                .slice(0, 3);
+                .slice(0, 2);
               return (
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -541,46 +556,62 @@ export default function VaultView({
           />
 
           {/* Full Interactive Tracklist for Center Album */}
-          {activeAlbum && (
-            <div className="sl-panel p-4">
-              <div className="flex items-center justify-between mb-2.5">
-                <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
-                  Tracklist
+          {activeAlbum && (() => {
+            const discGroups = groupTracksByDisc(activeAlbum.tracks || []);
+            const isMultiDisc = discGroups.length > 1;
+            return (
+              <div className="sl-panel p-4">
+                <div className="flex items-center justify-between mb-2.5">
+                  <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
+                    Tracklist{isMultiDisc ? ` · ${discGroups.length} Discs` : ""}
+                  </div>
+                  <div className="sl-mono text-[10px] sl-muted">
+                    {activeAlbum.track_count} tracks · {fmtAlbumDur(activeAlbum.total_duration_s)}
+                  </div>
                 </div>
-                <div className="sl-mono text-[10px] sl-muted">
-                  {activeAlbum.track_count} tracks · {fmtAlbumDur(activeAlbum.total_duration_s)}
+                <div className="space-y-3">
+                  {discGroups.map(group => (
+                    <div key={group.disc}>
+                      {isMultiDisc && (
+                        <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted px-2.5 pb-1 mb-1 border-b sl-divider flex items-center justify-between">
+                          <span>Disc {group.disc}</span>
+                          <span>{group.items.length} tracks</span>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
+                        {group.items.map(({ tr, idx: i }) => {
+                          const isCurrentTrack =
+                            playingVaultId === activeAlbum.vault_album_id && nowPlaying?.idx === i;
+                          return (
+                            <button
+                              key={tr.id}
+                              onClick={() => onPlayVault?.(activeAlbum, i)}
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
+                              style={
+                                isCurrentTrack
+                                  ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
+                                  : { border: "1px solid transparent" }
+                              }
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span className="sl-mono text-[10px] sl-muted w-6 shrink-0">
+                                  {isCurrentTrack && isPlaying ? "▶" : String(tr.track_num || i + 1).padStart(2, "0")}
+                                </span>
+                                <span className="truncate font-medium">{tr.title}</span>
+                              </span>
+                              <span className="sl-mono text-[10px] sl-muted shrink-0">
+                                {fmtDur(tr.duration_s)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
-                {(activeAlbum.tracks || []).map((tr, i) => {
-                  const isCurrentTrack =
-                    playingVaultId === activeAlbum.vault_album_id && nowPlaying?.idx === i;
-                  return (
-                    <button
-                      key={tr.id}
-                      onClick={() => onPlayVault?.(activeAlbum, i)}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
-                      style={
-                        isCurrentTrack
-                          ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
-                          : { border: "1px solid transparent" }
-                      }
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <span className="sl-mono text-[10px] sl-muted w-6 shrink-0">
-                          {isCurrentTrack && isPlaying ? "▶" : String(tr.track_num || i + 1).padStart(2, "0")}
-                        </span>
-                        <span className="truncate font-medium">{tr.title}</span>
-                      </span>
-                      <span className="sl-mono text-[10px] sl-muted shrink-0">
-                        {fmtDur(tr.duration_s)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       ) : (
         /* Clean Full-Album Table List View */
@@ -706,37 +737,50 @@ export default function VaultView({
                         </div>
                       </td>
                     </tr>
-                    {isExpanded && (
-                      <tr className="border-b sl-divider" style={{ background: "var(--sl-rail)" }}>
-                        <td colSpan={7} className="px-6 py-3">
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
-                            {(alb.tracks || []).map((tr, ti) => {
-                              const isCurrent = isThis && nowPlaying?.idx === ti;
-                              return (
-                                <button
-                                  key={tr.id}
-                                  onClick={() => onPlayVault?.(alb, ti)}
-                                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
-                                  style={
-                                    isCurrent
-                                      ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
-                                      : { border: "1px solid transparent" }
-                                  }
-                                >
-                                  <span className="flex items-center gap-2 min-w-0">
-                                    <span className="sl-mono text-[10px] sl-muted w-6 shrink-0">
-                                      {isCurrent && isPlaying ? "▶" : String(tr.track_num || ti + 1).padStart(2, "0")}
-                                    </span>
-                                    <span className="truncate font-medium">{tr.title}</span>
-                                  </span>
-                                  <span className="sl-mono text-[10px] sl-muted shrink-0">{fmtDur(tr.duration_s)}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </td>
-                      </tr>
-                    )}
+                    {isExpanded && (() => {
+                      const discGroups = groupTracksByDisc(alb.tracks || []);
+                      const isMultiDisc = discGroups.length > 1;
+                      return (
+                        <tr className="border-b sl-divider" style={{ background: "var(--sl-rail)" }}>
+                          <td colSpan={7} className="px-6 py-3 space-y-2.5">
+                            {discGroups.map(group => (
+                              <div key={group.disc}>
+                                {isMultiDisc && (
+                                  <div className="sl-mono text-[10px] uppercase tracking-wider sl-muted px-2.5 pb-1 mb-1 border-b sl-divider">
+                                    Disc {group.disc}
+                                  </div>
+                                )}
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-0.5">
+                                  {group.items.map(({ tr, idx: ti }) => {
+                                    const isCurrent = isThis && nowPlaying?.idx === ti;
+                                    return (
+                                      <button
+                                        key={tr.id}
+                                        onClick={() => onPlayVault?.(alb, ti)}
+                                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
+                                        style={
+                                          isCurrent
+                                            ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
+                                            : { border: "1px solid transparent" }
+                                        }
+                                      >
+                                        <span className="flex items-center gap-2 min-w-0">
+                                          <span className="sl-mono text-[10px] sl-muted w-6 shrink-0">
+                                            {isCurrent && isPlaying ? "▶" : String(tr.track_num || ti + 1).padStart(2, "0")}
+                                          </span>
+                                          <span className="truncate font-medium">{tr.title}</span>
+                                        </span>
+                                        <span className="sl-mono text-[10px] sl-muted shrink-0">{fmtDur(tr.duration_s)}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+                          </td>
+                        </tr>
+                      );
+                    })()}
                   </React.Fragment>
                 );
               })}

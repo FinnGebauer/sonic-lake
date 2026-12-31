@@ -70,6 +70,7 @@ class TrackInfo:
     disc_num: int
     disc_total: int
     size_bytes: int
+    genre: str = ""
 
 
 @dataclass
@@ -211,6 +212,7 @@ def probe_track(path: Path) -> TrackInfo:
         disc_num=disc_num or 1,
         disc_total=disc_total,
         size_bytes=size_bytes,
+        genre=tags.get("genre") or "",
     )
 
 
@@ -303,16 +305,23 @@ def choose_album_metadata(tracks: list[TrackInfo], fallback_artist: str = "", fa
     """Derive consistent (album_artist, album, year) across all tracks in an album."""
     from collections import Counter
 
-    aa_counts = Counter(t.album_artist for t in tracks if t.album_artist)
-    if len(aa_counts) > 1:
-        # Check if multiple distinct artists without a shared album_artist -> Various Artists
-        raw_artists = Counter(t.artist for t in tracks if t.artist)
-        top_aa, top_cnt = aa_counts.most_common(1)[0]
-        album_artist = top_aa if top_cnt >= len(tracks) * 0.6 else "Various Artists"
-        if not album_artist and raw_artists:
-            album_artist = raw_artists.most_common(1)[0][0]
-    elif aa_counts:
-        album_artist = aa_counts.most_common(1)[0][0]
+    # Group album_artist by normalized key so case/punctuation variants (e.g. 'by the' vs 'By The')
+    # never falsely trigger 'Various Artists'.
+    aa_groups: dict[str, Counter[str]] = {}
+    for t in tracks:
+        if not t.album_artist:
+            continue
+        nk = norm_text(t.album_artist) or t.album_artist.lower()
+        aa_groups.setdefault(nk, Counter())[t.album_artist] += 1
+
+    if len(aa_groups) > 1:
+        ranked = sorted(aa_groups.items(), key=lambda kv: sum(kv[1].values()), reverse=True)
+        top_group = ranked[0][1]
+        top_cnt = sum(top_group.values())
+        album_artist = top_group.most_common(1)[0][0] if top_cnt >= len(tracks) * 0.6 else "Various Artists"
+    elif aa_groups:
+        only_group = next(iter(aa_groups.values()))
+        album_artist = only_group.most_common(1)[0][0]
     else:
         album_artist = fallback_artist or "Unknown Artist"
 
@@ -424,7 +433,7 @@ def import_album_folder(
     dest_dir = build_album_dest_dir(library_root, album_artist, album, year)
 
     disc_nums = {t.disc_num for t in tracks}
-    multi_disc = len(disc_nums) > 1 or any(t.disc_total > 1 for t in tracks)
+    multi_disc = len(disc_nums) > 1 or any(t.disc_num > 1 or t.disc_total > 1 for t in tracks)
 
     src_bytes = sum(t.size_bytes for t in tracks)
     formats = {f"{t.codec.upper()} {t.bit_depth}b/{t.sample_rate/1000:.1f}k" if t.ext == ".flac" else t.ext.lstrip(".").upper() for t in tracks}
@@ -587,6 +596,21 @@ def scan_existing_vault_keys(library_root: Path, workers: int = 6) -> dict[str, 
     return keys
 
 
+def _is_same_dir(a: Path, b: Path) -> bool:
+    """True if a and b refer to the same directory inode (safe on case-insensitive APFS)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return a.resolve() == b.resolve()
+
+
+def _rel_display(path: Path, root: Path) -> Path:
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        return path
+
+
 def upgrade_lossy_if_exists(
     res: AlbumImportResult,
     vault_keys: dict[str, Path],
@@ -602,14 +626,20 @@ def upgrade_lossy_if_exists(
     for k in (res.canonical_key, comp_key):
         if k and k in vault_keys:
             d = vault_keys[k]
-            if d not in candidate_dirs:
+            if not any(existing.exists() and d.exists() and _is_same_dir(existing, d) for existing in candidate_dirs) and d not in candidate_dirs:
                 candidate_dirs.append(d)
+
+    # Always include res.dest_dir itself so leftover lossy files sitting alongside newly written
+    # lossless tracks are purged even if vault_keys didn't match (e.g. APFS case difference or split rip).
+    if res.dest_dir.exists() and not any(d.exists() and _is_same_dir(d, res.dest_dir) for d in candidate_dirs):
+        candidate_dirs.append(res.dest_dir)
 
     for old_dir in candidate_dirs:
         if not old_dir.exists():
             continue
-        if old_dir.resolve() == res.dest_dir.resolve():
-            # Same folder: remove any older lossy tracks sitting alongside the newly written lossless tracks
+        if res.dest_dir.exists() and _is_same_dir(old_dir, res.dest_dir):
+            # Same folder (including case-only path differences on macOS APFS):
+            # remove any older lossy tracks sitting alongside the newly written lossless tracks.
             lossy_files = [
                 p for p in sorted(old_dir.iterdir())
                 if p.is_file() and not is_hidden_fs_name(p.name) and p.suffix.lower() in LOSSY_EXTS
@@ -618,9 +648,9 @@ def upgrade_lossy_if_exists(
                 if not dry_run:
                     for lf in lossy_files:
                         lf.unlink(missing_ok=True)
-                print(f"    [UPGRADED -> LOSSLESS] Removed {len(lossy_files)} older lossy track(s) in {old_dir.relative_to(library_root)}")
+                print(f"    [UPGRADED -> LOSSLESS] Removed {len(lossy_files)} older lossy track(s) in {_rel_display(old_dir, library_root)}")
         else:
-            # Different folder (e.g. missing year or acronym variant like A.F.I vs AFI)
+            # Truly different folder (e.g. missing year, apostrophe diff, or acronym variant like A.F.I vs AFI)
             old_audio, _ = collect_folder_files(old_dir, recursive=False)
             if old_audio and all(p.suffix.lower() in LOSSY_EXTS for p in old_audio):
                 rescued = copy_missing_extras(old_dir, res.dest_dir, dry_run=dry_run, recursive=False)
@@ -628,8 +658,7 @@ def upgrade_lossy_if_exists(
                     shutil.rmtree(old_dir, ignore_errors=True)
                     prune_empty_parents(old_dir.parent, library_root)
                 rescue_note = f" (+{rescued} booklets/scans carried over)" if rescued else ""
-                rel_old = old_dir.relative_to(library_root) if str(old_dir).startswith(str(library_root)) else old_dir
-                print(f"    [UPGRADED -> LOSSLESS] Replaced older lossy folder: {rel_old}{rescue_note}")
+                print(f"    [UPGRADED -> LOSSLESS] Replaced older lossy folder: {_rel_display(old_dir, library_root)}{rescue_note}")
 
     if res.canonical_key:
         vault_keys[res.canonical_key] = res.dest_dir
@@ -707,12 +736,13 @@ def snapshot_inbox(inbox_dir: Path) -> dict[str, tuple[int, float]]:
     return snap
 
 
-def wait_for_inbox_settle(inbox_dir: Path, settle_seconds: int = 6, max_wait: int = 600) -> bool:
+def wait_for_inbox_settle(inbox_dir: Path, settle_seconds: int = 12, max_wait: int = 600) -> bool:
     """Wait until files in inbox_dir stop changing size/mtime (protects active downloads & XLD CD rips)."""
     t0 = time.time()
     prev = snapshot_inbox(inbox_dir)
     if not prev:
         return False
+    stalled_flac_checks = 0
     while time.time() - t0 < max_wait:
         # Also wait while Chrome/Safari partial downloads exist
         has_partial = any(k.endswith((".crdownload", ".download", ".part", ".tmp")) for k in prev)
@@ -721,7 +751,23 @@ def wait_for_inbox_settle(inbox_dir: Path, settle_seconds: int = 6, max_wait: in
         if not curr:
             return False
         if not has_partial and curr == prev:
-            return True
+            # Guard against XLD stalling mid-track while retrying a scratched CD sector:
+            # verify every .flac stream in inbox is complete before importing.
+            incomplete_flac = False
+            for path_str in curr:
+                if path_str.lower().endswith(".flac"):
+                    try:
+                        verify_flac(Path(path_str))
+                    except Exception:
+                        incomplete_flac = True
+                        break
+            if not incomplete_flac:
+                return True
+            stalled_flac_checks += 1
+            if stalled_flac_checks >= 5:
+                return True
+        else:
+            stalled_flac_checks = 0
         prev = curr
     return True
 
@@ -739,6 +785,29 @@ def format_mb(nbytes: int) -> str:
     return f"{nbytes / (1024 ** 2):.1f} MB"
 
 
+def _maybe_upgrade_cover(res: AlbumImportResult, dry_run: bool = False) -> None:
+    """Auto-fetch 1200x1200 cover.jpg (+ FLAC embed) when local cover is missing or <800px."""
+    try:
+        from pipelines.fetch_vault_covers import ensure_album_cover
+
+        cov = ensure_album_cover(
+            res.dest_dir,
+            artist=res.album_artist,
+            album=res.album,
+            year=res.year,
+            min_px=800,
+            embed_flac=True,
+            dry_run=dry_run,
+        )
+        if cov.status in ("upgraded", "extracted_embedded", "dry_run_upgrade"):
+            old_s = f"{cov.old_dims[0]}x{cov.old_dims[1]}" if cov.old_dims[0] else "none"
+            new_s = f"{cov.new_dims[0]}x{cov.new_dims[1]}"
+            emb_s = f", embedded in {cov.embedded_flacs} FLAC" if cov.embedded_flacs else ""
+            print(f"    [COVER -> {cov.source}] {old_s} -> {new_s}{emb_s}")
+    except Exception as exc:
+        print(f"    [COVER WARN] {res.album_artist} — {res.album}: {exc}", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sonic Lake Local Vault Importer & FLAC Integrity Encoder")
     parser.add_argument("--vault", type=Path, default=Path.home() / "Music" / "Vault", help="Vault root directory")
@@ -747,9 +816,10 @@ def main() -> int:
     parser.add_argument("--move-legacy", action="store_true", help="Move legacy files into Vault in-place instead of copying (saves disk space on same volume)")
     parser.add_argument("--delete-replaced-legacy", action="store_true", help="Delete legacy MP3 album folders that were replaced by verified FLACs in Vault")
     parser.add_argument("--no-cap-16bit", action="store_true", help="Keep hi-res >16-bit / >48kHz FLACs untouched")
+    parser.add_argument("--no-fetch-cover", action="store_true", help="Skip auto-fetching high-res 1200x1200 cover.jpg for imported albums")
     parser.add_argument("--zips-only", action="store_true", help="Only process .zip archives in inbox (ignore subfolders)")
     parser.add_argument("--watch-trigger", action="store_true", help="Run in launchd WatchPaths mode (lockfile + settle wait + quiet exit if empty)")
-    parser.add_argument("--settle-seconds", type=int, default=6, help="Seconds files must stay unchanged in --watch-trigger mode")
+    parser.add_argument("--settle-seconds", type=int, default=12, help="Seconds files must stay unchanged in --watch-trigger mode")
     parser.add_argument("--clean-inbox", action="store_true", help="Delete processed ZIPs/folders from inbox after verified import")
     parser.add_argument("--notify", action="store_true", help="Send a native macOS notification after import")
     parser.add_argument("--skip-reindex", action="store_true", help="Skip refreshing raw_local_library_*.parquet after import")
@@ -801,6 +871,8 @@ def main() -> int:
             res = import_zip_archive(zp, library_root, cap_16bit=cap_16bit, dry_run=args.dry_run, workers=args.workers)
             imported_results.append(res)
             upgrade_lossy_if_exists(res, vault_keys, library_root, dry_run=args.dry_run)
+            if not args.no_fetch_cover:
+                _maybe_upgrade_cover(res, dry_run=args.dry_run)
             vault_keys[res.canonical_key] = res.dest_dir
             total_src_bytes += res.src_bytes
             total_dest_bytes += res.dest_bytes
@@ -815,6 +887,8 @@ def main() -> int:
             res = import_album_folder(fld, library_root, source_label=fld.name, cap_16bit=cap_16bit, dry_run=args.dry_run, workers=args.workers)
             imported_results.append(res)
             upgrade_lossy_if_exists(res, vault_keys, library_root, dry_run=args.dry_run)
+            if not args.no_fetch_cover:
+                _maybe_upgrade_cover(res, dry_run=args.dry_run)
             vault_keys[res.canonical_key] = res.dest_dir
             total_src_bytes += res.src_bytes
             total_dest_bytes += res.dest_bytes
@@ -823,23 +897,58 @@ def main() -> int:
                 shutil.rmtree(fld)
 
         if loose_audio:
-            with tempfile.TemporaryDirectory(prefix="sonic_loose_") as td:
-                td_path = Path(td)
-                moved_files: list[Path] = []
-                for p in sorted(inbox_dir.iterdir()):
-                    if p.is_file() and not p.name.startswith(".") and (p.suffix.lower() in AUDIO_EXTS or p.suffix.lower() in EXTRA_EXTS):
-                        shutil.copy2(p, td_path / p.name)
-                        moved_files.append(p)
-                res = import_album_folder(td_path, library_root, source_label="_inbox", cap_16bit=cap_16bit, dry_run=args.dry_run, workers=args.workers)
+            probed_loose = [t for p in loose_audio if (t := safe_probe_track(p)) is not None]
+            loose_groups: dict[str, list[TrackInfo]] = {}
+            for t in probed_loose:
+                gkey = (
+                    make_canonical_key(t.album_artist or t.artist, t.album)
+                    or f"{norm_text(t.album_artist or t.artist)}::{core_album_norm(t.album)}"
+                    or "__loose__"
+                )
+                loose_groups.setdefault(gkey, []).append(t)
+
+            loose_extras = [
+                p for p in sorted(inbox_dir.iterdir())
+                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in EXTRA_EXTS
+            ]
+            claimed_extras: set[Path] = set()
+            multi_group = len(loose_groups) > 1
+
+            for gkey, grp_tracks in loose_groups.items():
+                if not multi_group:
+                    grp_extras = list(loose_extras)
+                else:
+                    alb_norm = core_album_norm(grp_tracks[0].album)
+                    grp_extras = [
+                        ex for ex in loose_extras
+                        if ex not in claimed_extras and alb_norm and alb_norm in norm_text(ex.stem)
+                    ]
+                claimed_extras.update(grp_extras)
+
+                res = import_album_folder(
+                    inbox_dir,
+                    library_root=library_root,
+                    source_label="_inbox",
+                    cap_16bit=cap_16bit,
+                    dry_run=args.dry_run,
+                    workers=args.workers,
+                    recursive=False,
+                    preprobed_tracks=grp_tracks,
+                    precollected_extras=grp_extras,
+                )
                 imported_results.append(res)
                 upgrade_lossy_if_exists(res, vault_keys, library_root, dry_run=args.dry_run)
+                if not args.no_fetch_cover:
+                    _maybe_upgrade_cover(res, dry_run=args.dry_run)
                 vault_keys[res.canonical_key] = res.dest_dir
                 total_src_bytes += res.src_bytes
                 total_dest_bytes += res.dest_bytes
                 print(f"  [LOOSE] {res.album_artist} — {res.year or '????'} - {res.album} ({res.track_count} trk)")
                 if args.clean_inbox and not args.dry_run:
-                    for p in moved_files:
-                        p.unlink(missing_ok=True)
+                    for t in grp_tracks:
+                        t.src_path.unlink(missing_ok=True)
+                    for ex in grp_extras:
+                        ex.unlink(missing_ok=True)
 
     legacy_migrated_count = 0
     if args.legacy_media:

@@ -225,7 +225,11 @@ def api_vault_albums() -> dict:
             "last_played": eng.get("last_played", ""),
             "seen_live": eng.get("seen_live", False),
             "label": eng.get("label", ""),
-            "genres": eng.get("genres") or a.get("genre") or artist_genres_map.get(a.get("artist_norm") or "", ""),
+            "genres": (
+                ingest_vault.normalize_genres(eng.get("genres"), max_tags=2)
+                or ingest_vault.normalize_genres(a.get("genre"), max_tags=2)
+                or ingest_vault.normalize_genres(artist_genres_map.get(a.get("artist_norm") or ""), max_tags=2)
+            ),
             "has_clap": ck in towers["clap"],
         })
 

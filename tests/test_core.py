@@ -422,3 +422,21 @@ def test_openapi_exports_typed_response_schemas() -> None:
     }
     missing = required - exported
     assert not missing, f"Missing OpenAPI response schemas: {sorted(missing)}"
+
+
+def test_vault_genre_normalization() -> None:
+    import ingest_vault
+
+    # ID3v1 junk & numeric codes are dropped cleanly
+    assert ingest_vault.normalize_genres("Trop Rock") == ""
+    assert ingest_vault.normalize_genres(["Other", "Unknown", "(17)", "Trop Rock"]) == ""
+
+    # Synonyms collapse into a tight canonical taxonomy
+    assert ingest_vault.normalize_genres("hip.hop") == "hip-hop"
+    assert ingest_vault.normalize_genres("Rap & Hip-Hop") == "hip-hop"
+    assert ingest_vault.normalize_genres("Blackened Shoegaze") == "shoegaze"
+    assert ingest_vault.normalize_genres("Indie / Dream Pop") == "indie, shoegaze"
+    assert ingest_vault.normalize_genres("Dance & House") == "electronic"
+
+    # Strict max_tags=2 cap prevents genre bloat
+    assert ingest_vault.normalize_genres("Indie Rock, Shoegaze, Post-Punk, Noise Rock", max_tags=2) == "indie, shoegaze"

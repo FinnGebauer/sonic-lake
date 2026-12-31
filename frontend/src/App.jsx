@@ -755,31 +755,43 @@ export default function App() {
                 </button>
               </div>
               <div className="overflow-y-auto p-1.5 space-y-0.5">
-                {nowPlaying.tracks.map((tr, i) => {
-                  const active = i === nowPlaying.idx;
-                  return (
-                    <button
-                      key={tr.id || i}
-                      onClick={() => switchTrack(i)}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
-                      style={
-                        active
-                          ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
-                          : { border: "1px solid transparent" }
-                      }
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <span className="sl-mono text-[10px] sl-muted w-5 shrink-0">
-                          {active && isPlaying ? "▶" : String(tr.track_num || i + 1).padStart(2, "0")}
-                        </span>
-                        <span className="truncate font-medium">{tr.title}</span>
-                      </span>
-                      {tr.duration_s > 0 && (
-                        <span className="sl-mono text-[10px] sl-muted shrink-0">{fmtPlayerTime(tr.duration_s)}</span>
-                      )}
-                    </button>
-                  );
-                })}
+                {(() => {
+                  const hasMultiDisc = new Set(nowPlaying.tracks.map(t => t.disc_num || 1)).size > 1;
+                  return nowPlaying.tracks.map((tr, i) => {
+                    const active = i === nowPlaying.idx;
+                    const disc = tr.disc_num || 1;
+                    const prevDisc = i > 0 ? nowPlaying.tracks[i - 1].disc_num || 1 : null;
+                    const showDiscHeader = hasMultiDisc && disc !== prevDisc;
+                    return (
+                      <React.Fragment key={tr.id || i}>
+                        {showDiscHeader && (
+                          <div className="sl-mono text-[9px] uppercase tracking-wider sl-muted px-2.5 pt-2 pb-1 border-b sl-divider">
+                            Disc {disc}
+                          </div>
+                        )}
+                        <button
+                          onClick={() => switchTrack(i)}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-xs transition hover:bg-[var(--sl-surface-2)]"
+                          style={
+                            active
+                              ? { background: "var(--sl-accent-soft)", color: "var(--sl-accent)", border: "1px solid var(--sl-accent-border)" }
+                              : { border: "1px solid transparent" }
+                          }
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <span className="sl-mono text-[10px] sl-muted w-5 shrink-0">
+                              {active && isPlaying ? "▶" : String(tr.track_num || i + 1).padStart(2, "0")}
+                            </span>
+                            <span className="truncate font-medium">{tr.title}</span>
+                          </span>
+                          {tr.duration_s > 0 && (
+                            <span className="sl-mono text-[10px] sl-muted shrink-0">{fmtPlayerTime(tr.duration_s)}</span>
+                          )}
+                        </button>
+                      </React.Fragment>
+                    );
+                  });
+                })()}
 
                 {albumQueue.length > 0 && (
                   <div className="mt-2 pt-2 border-t sl-divider space-y-1 px-1">

@@ -524,3 +524,57 @@ class MissedByFavoriteItem(BaseModel):
 
 class RediscoveryResponse(BaseModel):
     missed_by_favorites: list[MissedByFavoriteItem]
+
+
+# =============================================================================
+# MusicDB Archive Viewer & Staying Power (/api/musicdb)
+# =============================================================================
+
+
+class MusicDbGenreCount(BaseModel):
+    name: str
+    count: int
+
+
+class MusicDbAlbum(BaseModel):
+    canonical_album_key: str
+    musicdb_year: int | None = None
+    rank: int | None = None
+    artist: str
+    album: str
+    rating: float | None = None
+    orig_rating_10: float | None = None
+    is_favorite: bool
+    genres: str
+    country: str
+    label: str
+    notes: str
+    total_plays: int
+    release_year_plays: int
+    post_year_plays: int
+    active_years: int
+    last_played: str
+    archetype: str
+    staying_power: Literal["true_classic", "sleeper", "faded_hype", "recent", "steady"]
+    seen_live: bool
+    owned_vault: bool
+    vault_album_id: str | None = None
+    vault_lossless: bool = False
+    vault_format: str | None = None
+    cover_url: str
+    deezer_album_id: int | None = None
+
+
+class MusicDbSummary(BaseModel):
+    total_albums: int
+    years: list[int]
+    true_classics: int
+    sleepers: int
+    faded_hype: int
+    owned_count: int
+    top_genres: list[MusicDbGenreCount]
+
+
+class MusicDbResponse(BaseModel):
+    summary: MusicDbSummary
+    items: list[MusicDbAlbum]

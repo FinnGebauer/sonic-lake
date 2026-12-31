@@ -51,13 +51,14 @@ def _build_synthetic_warehouse(duckdb_path: Path) -> None:
         con.execute("""
             CREATE TABLE main_silver.stg_listens_deduped (
                 canonical_album_key VARCHAR,
-                listened_at TIMESTAMP
+                listened_at TIMESTAMP,
+                listened_ts TIMESTAMP WITH TIME ZONE
             )
         """)
         con.execute("""
             INSERT INTO main_silver.stg_listens_deduped VALUES
-                ('test artist::synthetic lp', TIMESTAMP '2024-06-01 12:00:00'),
-                ('unowned fav::evergreen gem', TIMESTAMP '2024-06-02 12:00:00')
+                ('test artist::synthetic lp', TIMESTAMP '2024-06-01 12:00:00', TIMESTAMPTZ '2024-06-01 12:00:00+00'),
+                ('unowned fav::evergreen gem', TIMESTAMP '2024-06-02 12:00:00', TIMESTAMPTZ '2024-06-02 12:00:00+00')
         """)
 
         con.execute("""
@@ -75,13 +76,25 @@ def _build_synthetic_warehouse(duckdb_path: Path) -> None:
 
         con.execute("""
             CREATE TABLE main_silver.stg_musicdb_albums (
-                canonical_album_key VARCHAR
+                canonical_album_key VARCHAR,
+                artist_norm VARCHAR,
+                musicdb_year INTEGER,
+                rank INTEGER,
+                artist VARCHAR,
+                album VARCHAR,
+                rating DOUBLE,
+                orig_rating_10 DOUBLE,
+                is_favorite BOOLEAN,
+                genres VARCHAR,
+                country VARCHAR,
+                label VARCHAR,
+                notes VARCHAR
             )
         """)
         con.execute("""
             INSERT INTO main_silver.stg_musicdb_albums VALUES
-                ('test artist::synthetic lp'),
-                ('unowned fav::evergreen gem')
+                ('test artist::synthetic lp', 'test artist', 2024, 3, 'Test Artist', 'Synthetic LP', 4.5, 9.0, true, 'shoegaze', 'DK', 'Sacred Bones', ''),
+                ('unowned fav::evergreen gem', 'unowned fav', 2022, 5, 'Unowned Fav', 'Evergreen Gem', 4.5, 9.0, true, 'dream pop', 'UK', '4AD', '')
         """)
 
         con.execute("CREATE TABLE main_silver.int_artists_seen_live (artist_norm VARCHAR)")
@@ -466,3 +479,17 @@ def test_invalid_triage_status_rejected_with_422(api_env: dict) -> None:
         json={"canonical_album_key": "foo::bar", "status": "banana"},
     )
     assert resp.status_code == 422
+
+
+def test_musicdb_archive_and_staying_power_endpoint(api_env: dict) -> None:
+    client: TestClient = api_env["client"]
+    resp = client.get("/api/musicdb")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["summary"]["total_albums"] == 2
+    assert data["summary"]["owned_count"] == 1
+    by_key = {item["canonical_album_key"]: item for item in data["items"]}
+    assert by_key["test artist::synthetic lp"]["owned_vault"] is True
+    assert by_key["test artist::synthetic lp"]["release_year_plays"] == 1
+    assert by_key["unowned fav::evergreen gem"]["post_year_plays"] == 1
+    assert by_key["unowned fav::evergreen gem"]["staying_power"] == "faded_hype"

@@ -7,6 +7,7 @@
 import type {
   CopenhagenToursResponse,
   HealthResponse,
+  MusicDbResponse,
   PreviewResponse,
   ScrobbleRequest,
   ShutdownResponse,
@@ -92,4 +93,8 @@ export function postTriage(payload: TriageReq): Promise<TriageResponse> {
 
 export function postShutdown(): Promise<ShutdownResponse> {
   return requestJson<ShutdownResponse>("/api/shutdown", { method: "POST" });
+}
+
+export function getMusicDb(): Promise<MusicDbResponse> {
+  return requestJson<MusicDbResponse>("/api/musicdb");
 }

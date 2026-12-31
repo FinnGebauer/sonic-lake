@@ -257,6 +257,55 @@ export interface MissedByFavoriteItem {
   triage_status?: string | null;
 }
 
+export interface MusicDbAlbum {
+  canonical_album_key: string;
+  musicdb_year?: number | null;
+  rank?: number | null;
+  artist: string;
+  album: string;
+  rating?: number | null;
+  orig_rating_10?: number | null;
+  is_favorite: boolean;
+  genres: string;
+  country: string;
+  label: string;
+  notes: string;
+  total_plays: number;
+  release_year_plays: number;
+  post_year_plays: number;
+  active_years: number;
+  last_played: string;
+  archetype: string;
+  staying_power: "true_classic" | "sleeper" | "faded_hype" | "recent" | "steady";
+  seen_live: boolean;
+  owned_vault: boolean;
+  vault_album_id?: string | null;
+  vault_lossless?: boolean;
+  vault_format?: string | null;
+  cover_url: string;
+  deezer_album_id?: number | null;
+}
+
+export interface MusicDbGenreCount {
+  name: string;
+  count: number;
+}
+
+export interface MusicDbResponse {
+  summary: MusicDbSummary;
+  items: MusicDbAlbum[];
+}
+
+export interface MusicDbSummary {
+  total_albums: number;
+  years: number[];
+  true_classics: number;
+  sleepers: number;
+  faded_hype: number;
+  owned_count: number;
+  top_genres: MusicDbGenreCount[];
+}
+
 export interface PastUnloggedShow {
   show_id: string;
   artist: string;

@@ -56,6 +56,7 @@ export default function VaultView({
   const [rescanning, setRescanning] = useState(false);
   const [viewMode, setViewMode] = useState("coverflow"); // 'coverflow' | 'list'
   const [fmtFilter, setFmtFilter] = useState("all"); // 'all' | 'flac' | 'mp3'
+  const [genreFilter, setGenreFilter] = useState("all");
   const [sortBy, setSortBy] = useState("artist"); // 'artist' | 'year' | 'plays' | 'recent'
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -98,12 +99,37 @@ export default function VaultView({
     }
   }
 
+  const topGenres = useMemo(() => {
+    const counts = new Map();
+    for (const a of data?.albums || []) {
+      const seen = new Set();
+      for (const raw of (a.genres || "").split(",")) {
+        const g = raw.trim().toLowerCase();
+        if (g && !seen.has(g)) {
+          seen.add(g);
+          counts.set(g, (counts.get(g) || 0) + 1);
+        }
+      }
+    }
+    return [...counts.entries()]
+      .filter(([, n]) => n >= 2)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 14);
+  }, [data]);
+
   const albums = useMemo(() => {
     const raw = data?.albums || [];
     const q = query.trim().toLowerCase();
     const filtered = raw.filter(a => {
       if (fmtFilter === "flac" && !a.is_lossless) return false;
       if (fmtFilter === "mp3" && a.is_lossless) return false;
+      if (genreFilter !== "all") {
+        const albGenres = (a.genres || "")
+          .split(",")
+          .map(g => g.trim().toLowerCase())
+          .filter(Boolean);
+        if (!albGenres.includes(genreFilter)) return false;
+      }
       if (q && !`${a.artist} ${a.album} ${a.label || ""} ${a.genres || ""}`.toLowerCase().includes(q)) {
         return false;
       }
@@ -120,7 +146,7 @@ export default function VaultView({
       sorted.sort((a, b) => a.artist.localeCompare(b.artist) || (a.year || 0) - (b.year || 0));
     }
     return sorted;
-  }, [data, fmtFilter, sortBy, query]);
+  }, [data, fmtFilter, genreFilter, sortBy, query]);
 
   // Snap to currently playing Vault album on initial Vault open (instead of alphabetical #1)
   useEffect(() => {
@@ -146,6 +172,7 @@ export default function VaultView({
     } else if (data?.albums?.some(a => a.vault_album_id === focusAlbumRequest.id)) {
       // Clear active filters so the target album becomes visible, then snap on next render
       setFmtFilter("all");
+      setGenreFilter("all");
       setQuery("");
       setPendingFocusId(focusAlbumRequest.id);
     }
@@ -337,6 +364,44 @@ export default function VaultView({
           </select>
         </div>
       </div>
+
+      {/* Genre Browsing Pills */}
+      {topGenres.length > 0 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+          <button
+            onClick={() => {
+              setGenreFilter("all");
+              setActiveIdx(0);
+            }}
+            className="px-2.5 py-1 rounded-full border shrink-0 transition"
+            style={
+              genreFilter === "all"
+                ? { background: "var(--sl-accent-soft)", borderColor: "var(--sl-accent-border)", color: "var(--sl-accent)" }
+                : { background: "var(--sl-surface)", borderColor: "var(--sl-border)", color: "var(--sl-muted)" }
+            }
+          >
+            All Genres
+          </button>
+          {topGenres.map(([g, count]) => (
+            <button
+              key={g}
+              onClick={() => {
+                setGenreFilter(prev => (prev === g ? "all" : g));
+                setActiveIdx(0);
+              }}
+              className="px-2.5 py-1 rounded-full border shrink-0 transition capitalize flex items-center gap-1.5"
+              style={
+                genreFilter === g
+                  ? { background: "var(--sl-accent-soft)", borderColor: "var(--sl-accent-border)", color: "var(--sl-accent)" }
+                  : { background: "var(--sl-surface)", borderColor: "var(--sl-border)", color: "var(--sl-text-soft)" }
+              }
+            >
+              <span>{g}</span>
+              <span className="sl-mono text-[9px] opacity-65">{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Empty Filter State */}
       {!albums.length ? (

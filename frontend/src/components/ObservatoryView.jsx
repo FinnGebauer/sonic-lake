@@ -13,8 +13,10 @@ import {
   HardDrive,
   ExternalLink,
   ArrowUpCircle,
+  BookMarked,
 } from "lucide-react";
 import SonicUniverse from "./SonicUniverse.jsx";
+import MusicDbViewer from "./MusicDbViewer.tsx";
 import { hiResCover } from "../utils/coverUrl.js";
 
 const ARCHETYPE_META = {
@@ -375,6 +377,7 @@ export default function ObservatoryView({
             ["archetypes", "Archetypes", Sparkles],
             ["timeline", "12-Year Timeline", BarChart3],
             ["ownership", "Ownership Audit", HardDrive],
+            ["musicdb", "MusicDB Archive", BookMarked],
           ].map(([id, label, Icon]) => {
             const active = lens === id;
             return (
@@ -1016,6 +1019,16 @@ export default function ObservatoryView({
             </div>
           </div>
         )
+      )}
+
+      {/* ==================== LENS 5: MUSICDB ARCHIVE & STAYING POWER ==================== */}
+      {lens === "musicdb" && (
+        <MusicDbViewer
+          onPlay={onPlay}
+          nowPlaying={nowPlaying}
+          isPlaying={isPlaying}
+          onWarpToStar={warpToStarfield}
+        />
       )}
     </div>
   );

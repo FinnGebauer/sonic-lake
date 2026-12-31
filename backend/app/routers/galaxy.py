@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import datetime
+
 import numpy as np
 from fastapi import APIRouter, Query
 
 import state_store
 from config import get_settings
 from deps import get_con, get_towers, get_triage_map, get_vault_meta
+from schemas import MusicDbResponse
 
 router = APIRouter()
 
@@ -404,3 +407,154 @@ def api_archetype_albums(
             "has_clap": ck in towers["clap"],
         })
     return {"archetype": archetype, "count": len(items), "items": items}
+
+
+@router.get("/api/musicdb", response_model=MusicDbResponse)
+def api_musicdb() -> dict:
+    """Return full MusicDB archive joined with post-release Staying Power metrics & Vault ownership."""
+    con = get_con()
+    vault = get_vault_meta()
+    dz_extra = state_store.get_deezer_cache_map()
+    current_year = datetime.date.today().year
+
+    try:
+        rows = con.execute(
+            """
+            with listen_splits as (
+                select
+                    l.canonical_album_key,
+                    count(*) as total_l_plays,
+                    count(distinct extract(year from l.listened_ts)::int) as l_active_years,
+                    max(l.listened_ts) as l_last_played,
+                    sum(case when extract(year from l.listened_ts)::int = m.musicdb_year then 1 else 0 end) as rel_yr_plays,
+                    sum(case when extract(year from l.listened_ts)::int > m.musicdb_year then 1 else 0 end) as post_yr_plays
+                from main_silver.stg_listens_deduped l
+                join main_silver.stg_musicdb_albums m
+                  on l.canonical_album_key = m.canonical_album_key
+                group by 1
+            )
+            select
+                m.canonical_album_key,
+                m.musicdb_year,
+                m.rank,
+                m.artist,
+                m.album,
+                m.rating,
+                m.orig_rating_10,
+                coalesce(m.is_favorite, false) as is_favorite,
+                coalesce(m.genres, '') as genres,
+                coalesce(m.country, '') as country,
+                coalesce(m.label, '') as label,
+                coalesce(m.notes, '') as notes,
+                coalesce(e.total_plays, ls.total_l_plays, 0) as total_plays,
+                coalesce(ls.rel_yr_plays, 0) as release_year_plays,
+                coalesce(ls.post_yr_plays, 0) as post_year_plays,
+                coalesce(e.active_years, ls.l_active_years, 0) as active_years,
+                cast(coalesce(e.last_played_at, ls.l_last_played) as varchar) as last_played,
+                coalesce(e.obsession_archetype, '') as archetype,
+                coalesce(e.seen_live_flag, false) as seen_live,
+                coalesce(p.cover_big, p.cover_medium) as dz_cover,
+                p.deezer_album_id
+            from main_silver.stg_musicdb_albums m
+            left join listen_splits ls on m.canonical_album_key = ls.canonical_album_key
+            left join main_gold.mart_album_engagement e on m.canonical_album_key = e.canonical_album_key
+            left join main_silver.stg_album_previews p on m.canonical_album_key = p.canonical_album_key
+            order by m.musicdb_year desc nulls last, m.rank asc nulls last, m.artist asc
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    items: list[dict] = []
+    years_set: set[int] = set()
+    genre_counts: dict[str, int] = {}
+    true_classics = sleepers = faded_hype = owned_count = 0
+
+    for r in rows:
+        ck = r[0]
+        yr = int(r[1]) if r[1] is not None else None
+        rank = int(r[2]) if r[2] is not None else None
+        is_fav = bool(r[7])
+        genres = r[8] or ""
+        total_plays = int(r[12] or 0)
+        rel_plays = int(r[13] or 0)
+        post_plays = int(r[14] or 0)
+        act_yrs = int(r[15] or 0)
+
+        if yr is not None:
+            years_set.add(yr)
+        seen_g: set[str] = set()
+        for raw_g in genres.split(","):
+            g = raw_g.strip().lower()
+            if g and g not in seen_g:
+                seen_g.add(g)
+                genre_counts[g] = genre_counts.get(g, 0) + 1
+
+        # Classify Staying Power strictly against post-release longevity
+        if yr is None or yr >= current_year - 1:
+            sp = "recent"
+        elif (post_plays >= 25 and act_yrs >= 3) or post_plays >= 50:
+            sp = "true_classic"
+            true_classics += 1
+        elif (rank is None or rank > 12) and (post_plays >= 15 or act_yrs >= 3):
+            sp = "sleeper"
+            sleepers += 1
+        elif ((rank is not None and rank <= 15) or is_fav) and post_plays < 8:
+            sp = "faded_hype"
+            faded_hype += 1
+        else:
+            sp = "steady"
+
+        v_alb = vault["albums_by_key"].get(ck)
+        if v_alb is not None:
+            owned_count += 1
+        has_local_art = bool(v_alb and (v_alb.get("cover_rel") or v_alb.get("has_embedded_art")))
+        fallback_cov = r[19] or (dz_extra[ck][1] if ck in dz_extra else "")
+        cov = f"/api/vault/art/{v_alb['vault_album_id']}" if has_local_art else fallback_cov
+        dz_id = int(r[20]) if r[20] else (dz_extra[ck][0] if ck in dz_extra else None)
+
+        items.append({
+            "canonical_album_key": ck,
+            "musicdb_year": yr,
+            "rank": rank,
+            "artist": r[3] or "",
+            "album": r[4] or "",
+            "rating": float(r[5]) if r[5] is not None else None,
+            "orig_rating_10": float(r[6]) if r[6] is not None else None,
+            "is_favorite": is_fav,
+            "genres": genres,
+            "country": r[9] or "",
+            "label": r[10] or "",
+            "notes": r[11] or "",
+            "total_plays": total_plays,
+            "release_year_plays": rel_plays,
+            "post_year_plays": post_plays,
+            "active_years": act_yrs,
+            "last_played": str(r[16] or "")[:10],
+            "archetype": r[17] or "",
+            "staying_power": sp,
+            "seen_live": bool(r[18]),
+            "owned_vault": v_alb is not None,
+            "vault_album_id": v_alb["vault_album_id"] if v_alb else None,
+            "vault_lossless": bool(v_alb.get("is_lossless")) if v_alb else False,
+            "vault_format": v_alb["format_badge"] if v_alb else None,
+            "cover_url": cov or "",
+            "deezer_album_id": dz_id,
+        })
+
+    top_genres = [
+        {"name": g, "count": c}
+        for g, c in sorted(genre_counts.items(), key=lambda x: (-x[1], x[0]))[:18]
+    ]
+    return {
+        "summary": {
+            "total_albums": len(items),
+            "years": sorted(years_set, reverse=True),
+            "true_classics": true_classics,
+            "sleepers": sleepers,
+            "faded_hype": faded_hype,
+            "owned_count": owned_count,
+            "top_genres": top_genres,
+        },
+        "items": items,
+    }

@@ -82,6 +82,7 @@ def api_vault_albums() -> dict:
     dz_extra = state_store.get_deezer_cache_map()
 
     eng_map: dict[str, dict] = {}
+    artist_genres_map: dict[str, str] = {}
     con = get_con()
     try:
         rows = con.execute(
@@ -113,6 +114,38 @@ def api_vault_albums() -> dict:
                 "genres": r[8] or "",
                 "dz_cover": r[9] or "",
             }
+        # Enrich artist-level genres from MusicDB & MusicBrainz artist tags so owned albums
+        # without an exact album-key hit still get clean genre filters.
+        try:
+            for an, g_raw in con.execute(
+                """
+                select artist_norm, string_agg(distinct genres, ', ')
+                from main_silver.stg_musicdb_albums
+                where artist_norm is not null and genres is not null and length(genres) > 0
+                group by 1
+                """
+            ).fetchall():
+                dedup = list(dict.fromkeys(x.strip() for x in (g_raw or "").split(",") if x.strip()))
+                if dedup:
+                    artist_genres_map[an] = ", ".join(dedup[:3])
+        except Exception as exc:
+            logger.debug("Skipping MusicDB artist genre fallback: %s", exc)
+        try:
+            for an, t_raw in con.execute(
+                """
+                select artist_norm, string_agg(tag, ', ' order by tag_votes desc)
+                from main_silver.dim_artist_tags
+                where artist_norm is not null
+                  and lower(tag) not in ('seen live', 'favorites', 'usa', 'uk', 'american', 'british', 'english')
+                group by 1
+                """
+            ).fetchall():
+                if an not in artist_genres_map and t_raw:
+                    dedup = list(dict.fromkeys(x.strip() for x in t_raw.split(",") if x.strip()))
+                    if dedup:
+                        artist_genres_map[an] = ", ".join(dedup[:3])
+        except Exception as exc:
+            logger.debug("Skipping dim_artist_tags genre fallback: %s", exc)
     finally:
         con.close()
 
@@ -192,7 +225,7 @@ def api_vault_albums() -> dict:
             "last_played": eng.get("last_played", ""),
             "seen_live": eng.get("seen_live", False),
             "label": eng.get("label", ""),
-            "genres": eng.get("genres", ""),
+            "genres": eng.get("genres") or a.get("genre") or artist_genres_map.get(a.get("artist_norm") or "", ""),
             "has_clap": ck in towers["clap"],
         })
 

@@ -78,7 +78,7 @@ export default function CoverFlow({
     <div
       className="sl-panel overflow-hidden select-none"
       style={{
-        background: "radial-gradient(ellipse at 50% 34%, #27211C 0%, var(--sl-bg) 74%)",
+        background: "radial-gradient(ellipse at 50% 34%, rgba(39, 33, 28, 0.78) 0%, rgba(20, 18, 16, 0.62) 74%)",
       }}
     >
       {/* Top subtle counter + prev/next controls */}

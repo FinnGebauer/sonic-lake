@@ -72,18 +72,22 @@ body {
   font-variant-numeric: tabular-nums;
 }
 .sl-panel {
-  background: var(--sl-surface);
+  background: color-mix(in srgb, var(--sl-surface) 86%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--sl-border);
   border-radius: var(--sl-radius);
   box-shadow: var(--sl-shadow);
 }
 .sl-panel-sub {
-  background: var(--sl-surface-2);
+  background: color-mix(in srgb, var(--sl-surface-2) 86%, transparent);
   border: 1px solid var(--sl-border);
   border-radius: var(--sl-radius-sm);
 }
 .sl-rail {
-  background: var(--sl-rail);
+  background: color-mix(in srgb, var(--sl-rail) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-color: var(--sl-border);
 }
 .sl-sleeve {

@@ -418,6 +418,7 @@ def test_openapi_exports_typed_response_schemas() -> None:
         "LabelRadarResponse",
         "RediscoveryResponse",
         "VibeResponse",
+        "MusicDbResponse",
     }
     missing = required - exported
     assert not missing, f"Missing OpenAPI response schemas: {sorted(missing)}"

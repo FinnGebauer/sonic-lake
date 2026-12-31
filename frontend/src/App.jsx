@@ -16,6 +16,7 @@ import {
   BarChart3,
   HardDrive,
   ListMusic,
+  Sparkles,
   X,
 } from "lucide-react";
 import CrateDigger from "./components/CrateDigger.jsx";
@@ -25,6 +26,7 @@ import PlaylistView from "./components/PlaylistView.jsx";
 import VaultView from "./components/VaultView.jsx";
 import SpotlightModal from "./components/SpotlightModal.jsx";
 import SystemHealthDrawer from "./components/SystemHealthDrawer.tsx";
+import AmbientGalaxyBackdrop from "./components/AmbientGalaxyBackdrop.tsx";
 import {
   getCopenhagenTours,
   getHealth,
@@ -59,6 +61,24 @@ export default function App() {
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [playlistsData, setPlaylistsData] = useState(null);
   const [tracklistOpen, setTracklistOpen] = useState(false);
+  const [ambientGalaxy, setAmbientGalaxy] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem("sonic_lake_ambient_galaxy");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+
+  function toggleAmbientGalaxy() {
+    setAmbientGalaxy(prev => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("sonic_lake_ambient_galaxy", String(next));
+      } catch (_) {}
+      return next;
+    });
+  }
 
   const isDesktopApp = typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 
@@ -195,7 +215,13 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row pb-16" style={{ background: "var(--sl-bg)", color: "var(--sl-text)" }}>
+    <div className="relative min-h-screen flex flex-col lg:flex-row pb-16" style={{ color: "var(--sl-text)" }}>
+      <AmbientGalaxyBackdrop
+        nowPlaying={nowPlaying}
+        isPlaying={isPlaying}
+        enabled={ambientGalaxy}
+        dimmed={tab === "observatory"}
+      />
       {/* Mobile / Tablet Compact Top Bar */}
       <header className="lg:hidden sticky top-0 z-30 border-b sl-divider px-4 py-2.5 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--sl-rail)" }}>
         <div className="flex items-center gap-2">
@@ -230,7 +256,7 @@ export default function App() {
       </header>
 
       {/* Desktop Slim Persistent Left Sidebar Rail */}
-      <aside className="hidden lg:flex flex-col justify-between w-[232px] shrink-0 sl-rail border-r sticky top-0 h-[calc(100vh-58px)] overflow-y-auto p-3.5 select-none">
+      <aside className="relative z-20 hidden lg:flex flex-col justify-between w-[232px] shrink-0 sl-rail border-r sticky top-0 h-[calc(100vh-58px)] overflow-y-auto p-3.5 select-none">
         <div className="space-y-5">
           {/* Brand Header + Direct Shortcut into Observatory Timeline */}
           <div className="px-1.5 space-y-1">
@@ -387,6 +413,27 @@ export default function App() {
         {/* Bottom System Health & Server Controls */}
         <div className="pt-3 border-t sl-divider space-y-1.5">
           <button
+            onClick={toggleAmbientGalaxy}
+            className="sl-btn-ghost w-full flex items-center justify-between px-2.5 py-1.5 text-[11px]"
+            title="Toggle ambient living 512-D starfield behind the app"
+          >
+            <span className="flex items-center gap-1.5">
+              <Sparkles className="w-3 h-3" style={{ color: ambientGalaxy ? "var(--sl-accent-2)" : "var(--sl-muted)" }} />
+              <span>Starfield BG</span>
+            </span>
+            <span
+              className="sl-mono text-[10px] px-1.5 py-0 rounded"
+              style={
+                ambientGalaxy
+                  ? { background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)" }
+                  : { background: "var(--sl-surface-2)", color: "var(--sl-muted)" }
+              }
+            >
+              {ambientGalaxy ? "ON" : "OFF"}
+            </span>
+          </button>
+
+          <button
             onClick={() => setHealthDrawerOpen(true)}
             className="sl-btn-ghost w-full flex items-center justify-between px-2.5 py-1.5 text-[11px]"
             title="Inspect engine diagnostics, data freshness, and logs"
@@ -425,7 +472,7 @@ export default function App() {
       </aside>
 
       {/* Main Content Stage */}
-      <main className="flex-1 min-w-0 px-5 py-4 max-w-[1600px] w-full mx-auto">
+      <main className="relative z-10 flex-1 min-w-0 px-5 py-4 max-w-[1600px] w-full mx-auto">
         {tab === "discover" && (
           <CrateDigger
             onPlay={playAlbum}

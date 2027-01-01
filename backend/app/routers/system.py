@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+import platform
+import subprocess
 import time
+import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from config import get_settings
 from logging_config import get_logger, get_recent_issues
@@ -84,3 +88,24 @@ def api_system_status() -> dict[str, Any]:
         "recent_issue_count": len(recent_issues),
         "recent_issues": recent_issues,
     }
+
+
+class OpenUrlReq(BaseModel):
+    url: str
+
+
+@router.post("/api/system/open-url")
+def api_system_open_url(req: OpenUrlReq) -> dict[str, Any]:
+    """Open an external http(s) URL in the OS default browser (fallback for native WKWebView)."""
+    url = (req.url or "").strip()
+    if not (url.startswith("https://") or url.startswith("http://")):
+        raise HTTPException(status_code=400, detail="Only http(s) URLs may be opened externally")
+    try:
+        if platform.system() == "Darwin":
+            subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            webbrowser.open(url)
+    except Exception as exc:
+        logger.warning("Failed opening external URL %s: %s", url, exc)
+        raise HTTPException(status_code=500, detail="Could not open external URL") from exc
+    return {"ok": True}

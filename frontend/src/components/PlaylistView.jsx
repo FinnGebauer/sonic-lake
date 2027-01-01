@@ -9,7 +9,6 @@ import {
   FolderPlus,
   List,
   GalleryHorizontalEnd,
-  CheckCircle2,
   Sparkles,
   Play,
   Pause,
@@ -271,44 +270,47 @@ export default function PlaylistView({
       {/* Header Bar */}
       <div className="sl-panel p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className="sl-mono text-[10px] uppercase tracking-wider px-2 py-0.5 rounded"
-                style={{ background: "var(--sl-good-soft)", color: "var(--sl-good)", border: "1px solid var(--sl-good-border)" }}
-              >
-                Spotify Playlist · Full Albums
-              </span>
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex flex-wrap items-baseline gap-2.5">
+              <h2 className="sl-display text-2xl font-semibold truncate">{currentPl?.name || "Spotify Playlist"}</h2>
               {isBestOfList && (
                 <span
                   className="sl-mono text-[10px] px-2 py-0.5 rounded"
                   style={{ background: "var(--sl-accent-2-soft)", color: "var(--sl-accent-2)", border: "1px solid var(--sl-accent-2-border)" }}
                   title="New Best Of albums auto-sync into your MusicDB Google Sheet on Sunday refresh"
                 >
-                  Auto-syncs → MusicDB
-                </span>
-              )}
-              {data && (
-                <span className="sl-mono text-xs sl-muted">
-                  {data.album_count} albums · {data.total_tracks} tracks
-                  {data.cache_hit ? " · instant cache" : ""}
-                  {data.lb_live_synced ? " · ListenBrainz live" : ""}
+                  → MusicDB
                 </span>
               )}
             </div>
-            <h2 className="sl-display text-2xl font-semibold truncate">{currentPl?.name || "Spotify Playlist"}</h2>
+            {data && (
+              <div className="sl-mono text-xs sl-muted">
+                {data.album_count} albums · {data.total_tracks} tracks
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {!isBestOfList && graduatedCount > 0 && (
+              <button
+                disabled={busyKey === "sweep"}
+                onClick={sweepGraduated}
+                className="sl-btn-good flex items-center gap-1.5 text-xs px-3 py-1.5 disabled:opacity-50"
+                title="Remove all albums with ≥60% of tracks played on ListenBrainz"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {busyKey === "sweep" ? "Sweeping..." : `Sweep ${graduatedCount} Spun`}
+              </button>
+            )}
             {allPlaylists.length > 1 && (
               <select
                 value={playlistId || ""}
                 onChange={e => onSelectPlaylist?.(e.target.value)}
-                className="sl-input text-xs px-2.5 py-1.5 max-w-[200px]"
+                className="sl-input text-xs px-2.5 py-1.5 max-w-[190px]"
               >
                 {allPlaylists.map(pl => (
                   <option key={pl.id} value={pl.id}>
-                    {pl.name} ({pl.album_count != null ? `${pl.album_count} alb` : `${pl.tracks_total} trk`})
+                    {pl.name} ({pl.album_count != null ? `${pl.album_count}` : `${pl.tracks_total}t`})
                   </option>
                 ))}
               </select>
@@ -321,7 +323,7 @@ export default function PlaylistView({
               className="sl-btn-ghost flex items-center gap-1.5 text-xs px-2.5 py-1.5"
               title="Refresh Spotify playlist & live ListenBrainz plays"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Sync Plays
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Sync
             </button>
             {currentPl?.url && (
               <a href={currentPl.url} target="_blank" rel="noreferrer" className="sl-btn-ghost flex items-center gap-1.5 text-xs px-2.5 py-1.5">
@@ -334,17 +336,16 @@ export default function PlaylistView({
         {/* Inline Rotation Strip for Forgotten Obsessions */}
         {isForgottenList && (
           <div
-            className="rounded-lg px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+            className="rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
             style={{ background: "var(--sl-surface-2)", border: "1px solid var(--sl-good-border)" }}
           >
             <div className="flex flex-wrap items-center gap-2">
               <RotateCcw className="w-3.5 h-3.5" style={{ color: "var(--sl-good)" }} />
-              <span className="font-medium">Auto-Rotate 10 Full Albums:</span>
               <select value={forgMode} onChange={e => setForgMode(e.target.value)} className="sl-input px-2 py-1 text-xs">
                 <option value="top">Top Forgotten (2y+)</option>
-                <option value="evergreen">Forgotten Evergreens (1y+)</option>
-                <option value="flash">Flash-in-the-Pan Check-In (2y+)</option>
-                <option value="mood">Current Mood Revisits (CLAP)</option>
+                <option value="evergreen">Evergreens (1y+)</option>
+                <option value="flash">Flash-in-the-Pan (2y+)</option>
+                <option value="mood">Current Mood (CLAP)</option>
                 <option value="rotating">Weighted Shuffle (2y+)</option>
                 <option value="deep_cut">4y+ Deep Cuts</option>
               </select>
@@ -369,29 +370,6 @@ export default function PlaylistView({
           </div>
         )}
       </div>
-
-      {/* ListenBrainz Graduation Banner when viewing Spun */}
-      {!isBestOfList && spinFilter === "graduated" && graduatedCount > 0 && (
-        <div
-          className="sl-panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
-          style={{ borderColor: "var(--sl-good-border)", background: "var(--sl-good-soft)" }}
-        >
-          <div className="flex items-center gap-2.5">
-            <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: "var(--sl-good)" }} />
-            <span>
-              <strong style={{ color: "var(--sl-good)" }}>{graduatedCount} album(s)</strong> with ≥60% of tracks played on ListenBrainz.
-            </span>
-          </div>
-          <button
-            disabled={busyKey === "sweep"}
-            onClick={sweepGraduated}
-            className="sl-btn-good px-3 py-1 text-[11px] flex items-center gap-1.5 disabled:opacity-50"
-          >
-            <Sparkles className="w-3 h-3" />
-            {busyKey === "sweep" ? "Sweeping..." : `Sweep All ${graduatedCount}`}
-          </button>
-        </div>
-      )}
 
       {/* Search, Spin Filter & Flow/List Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">

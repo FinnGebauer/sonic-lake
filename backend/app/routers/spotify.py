@@ -25,6 +25,16 @@ _GERMAN_MONTHS = [
 ]
 _PLAYLISTS_CACHE: tuple[float, dict] | None = None
 _LB_LIVE_CACHE: tuple[float, list[tuple[str, str, str]]] | None = None
+_SPOTIFY_UID_CACHE: str | None = None
+
+
+def _get_spotify_uid(sp) -> str:
+    global _SPOTIFY_UID_CACHE
+    if _SPOTIFY_UID_CACHE:
+        return _SPOTIFY_UID_CACHE
+    me = sp.req("GET", "me")
+    _SPOTIFY_UID_CACHE = me["id"]
+    return _SPOTIFY_UID_CACHE
 
 
 class CreatePlaylistReq(BaseModel):
@@ -153,8 +163,7 @@ def api_spotify_playlists(refresh: bool = Query(False)) -> dict:
         return _PLAYLISTS_CACHE[1]
 
     sp = get_spotify_user()
-    me = sp.req("GET", "me")
-    uid = me["id"]
+    uid = _get_spotify_uid(sp)
 
     cached_counts = state_store.get_all_playlist_album_counts()
     owned: list[dict] = []
@@ -236,10 +245,10 @@ def api_spotify_create_playlist(req: CreatePlaylistReq) -> dict:
     if not name:
         raise HTTPException(status_code=400, detail="Playlist name required")
     sp = get_spotify_user()
-    me = sp.req("GET", "me")
+    uid = _get_spotify_uid(sp)
     pl = sp.req(
         "POST",
-        f"users/{me['id']}/playlists",
+        f"users/{uid}/playlists",
         payload={"name": name, "public": req.public, "description": req.description},
     )
     _PLAYLISTS_CACHE = None
@@ -283,60 +292,69 @@ def api_spotify_playlist_albums(
         albums_order: list[str] = []
         albums_map: dict[str, dict] = {}
         offset = 0
-        while offset < 1200:
-            page = sp.req(
-                "GET",
-                f"playlists/{playlist_id}/tracks",
-                params={
-                    "fields": "items(added_at,track(uri,name,album(id,name,release_date,total_tracks,images,artists,external_urls))),next",
-                    "limit": 100,
-                    "offset": offset,
-                },
-            )
-            items = page.get("items") or []
-            for row in items:
-                trk = row.get("track") or {}
-                uri = trk.get("uri")
-                alb = trk.get("album") or {}
-                aid = alb.get("id")
-                if not uri or not aid:
-                    continue
-                total_tracks += 1
-                if aid not in albums_map:
-                    arts = alb.get("artists") or []
-                    artist = arts[0].get("name") if arts else "Unknown"
-                    album_name = alb.get("name") or ""
-                    imgs = alb.get("images") or []
-                    rdate = alb.get("release_date") or ""
-                    albums_order.append(aid)
-                    albums_map[aid] = {
-                        "spotify_album_id": aid,
-                        "canonical_album_key": make_canonical_key(artist, album_name),
-                        "artist_norm": norm_text(artist),
-                        "artist": artist,
-                        "album": album_name,
-                        "year": rdate[:4] if len(rdate) >= 4 else "",
-                        "release_date": rdate,
-                        "album_total_tracks": int(alb.get("total_tracks") or 0),
-                        "cover_url": imgs[0]["url"] if imgs else "",
-                        "spotify_url": (alb.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/album/{aid}",
-                        "added_at": (row.get("added_at") or "")[:10],
-                        "track_count": 0,
-                        "track_uris": [],
-                        "track_norms": [],
-                    }
-                albums_map[aid]["track_count"] += 1
-                albums_map[aid]["track_uris"].append(uri)
-                tn = norm_text(trk.get("name") or "")
-                if tn and tn not in albums_map[aid]["track_norms"]:
-                    albums_map[aid]["track_norms"].append(tn)
-            if not page.get("next") or len(items) < 100:
-                break
-            offset += 100
-
-        raw_albums = [albums_map[aid] for aid in reversed(albums_order)]
-        if snap_id:
-            state_store.set_playlist_cache(playlist_id, snap_id, len(raw_albums), total_tracks, raw_albums)
+        try:
+            while offset < 1200:
+                page = sp.req(
+                    "GET",
+                    f"playlists/{playlist_id}/tracks",
+                    params={
+                        "fields": "items(added_at,track(uri,name,album(id,name,release_date,total_tracks,images,artists,external_urls))),next",
+                        "limit": 100,
+                        "offset": offset,
+                    },
+                )
+                items = page.get("items") or []
+                for row in items:
+                    trk = row.get("track") or {}
+                    uri = trk.get("uri")
+                    alb = trk.get("album") or {}
+                    aid = alb.get("id")
+                    if not uri or not aid:
+                        continue
+                    total_tracks += 1
+                    if aid not in albums_map:
+                        arts = alb.get("artists") or []
+                        artist = arts[0].get("name") if arts else "Unknown"
+                        album_name = alb.get("name") or ""
+                        imgs = alb.get("images") or []
+                        rdate = alb.get("release_date") or ""
+                        albums_order.append(aid)
+                        albums_map[aid] = {
+                            "spotify_album_id": aid,
+                            "canonical_album_key": make_canonical_key(artist, album_name),
+                            "artist_norm": norm_text(artist),
+                            "artist": artist,
+                            "album": album_name,
+                            "year": rdate[:4] if len(rdate) >= 4 else "",
+                            "release_date": rdate,
+                            "album_total_tracks": int(alb.get("total_tracks") or 0),
+                            "cover_url": imgs[0]["url"] if imgs else "",
+                            "spotify_url": (alb.get("external_urls") or {}).get("spotify") or f"https://open.spotify.com/album/{aid}",
+                            "added_at": (row.get("added_at") or "")[:10],
+                            "track_count": 0,
+                            "track_uris": [],
+                            "track_norms": [],
+                        }
+                    albums_map[aid]["track_count"] += 1
+                    albums_map[aid]["track_uris"].append(uri)
+                    tn = norm_text(trk.get("name") or "")
+                    if tn and tn not in albums_map[aid]["track_norms"]:
+                        albums_map[aid]["track_norms"].append(tn)
+                if not page.get("next") or len(items) < 100:
+                    break
+                offset += 100
+        except RuntimeError as exc:
+            if cached:
+                logger.warning("Spotify fetch failed for %s (%s) — serving cached snapshot", playlist_id, exc)
+                cache_hit = True
+                raw_albums = [dict(a) for a in cached["albums"]]
+                total_tracks = cached["total_tracks"]
+            else:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        else:
+            raw_albums = [albums_map[aid] for aid in reversed(albums_order)]
+            if snap_id:
+                state_store.set_playlist_cache(playlist_id, snap_id, len(raw_albums), total_tracks, raw_albums)
 
     art_norms = sorted({a.get("artist_norm") or norm_text(a["artist"]) for a in raw_albums if a.get("artist")})
     tracks_by_artist: dict[str, set[str]] = {}

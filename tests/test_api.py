@@ -493,3 +493,10 @@ def test_musicdb_archive_and_staying_power_endpoint(api_env: dict) -> None:
     assert by_key["test artist::synthetic lp"]["release_year_plays"] == 1
     assert by_key["unowned fav::evergreen gem"]["post_year_plays"] == 1
     assert by_key["unowned fav::evergreen gem"]["staying_power"] == "faded_hype"
+
+
+def test_open_url_rejects_non_http_schemes(api_env: dict) -> None:
+    client: TestClient = api_env["client"]
+    for bad in ("file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", ""):
+        resp = client.post("/api/system/open-url", json={"url": bad})
+        assert resp.status_code == 400

@@ -489,7 +489,7 @@ export default function ConcertsView({ initialQuery = "", onClearInitialQuery, o
         <div className="sl-pill-bar flex flex-wrap items-center gap-1 p-1 text-xs">
           {[
             ["mine", `Mine (${counts.mine})`, "good"],
-            ["inbox", `Radar Inbox (${counts.inbox})`, "accent"],
+            ["inbox", `Inbox (${counts.inbox})`, "accent"],
             ["hidden", `Hidden (${counts.hidden})`, "muted"],
             ["all_venues", `All Venues (${data?.all_count || 0})`, "muted"],
           ].map(([k, lbl, tone]) => {
@@ -532,17 +532,10 @@ export default function ConcertsView({ initialQuery = "", onClearInitialQuery, o
             <input
               value={query}
               onChange={e => setQuery(e.target.value)}
-              placeholder="Filter artist or venue..."
-              className="sl-input text-xs pl-8 pr-3 py-1.5 w-44"
+              placeholder="Search..."
+              className="sl-input text-xs pl-8 pr-3 py-1.5 w-40"
             />
           </div>
-
-          {data?.calendar_synced_at && (
-            <span className="text-[11px] sl-mono sl-muted hidden xl:flex items-center gap-1 px-1">
-              <CalendarCheck className="w-3.5 h-3.5" style={{ color: "var(--sl-good)" }} />
-              GCal {data.calendar_synced_at.slice(5, 10)}
-            </span>
-          )}
 
           <button
             onClick={refreshVenues}
@@ -551,7 +544,7 @@ export default function ConcertsView({ initialQuery = "", onClearInitialQuery, o
             style={{ border: "1px solid var(--sl-accent-border)", background: "var(--sl-accent-soft)", color: "var(--sl-accent)" }}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
-            {refreshing ? "Scanning..." : "Refresh Shows"}
+            {refreshing ? "Scanning..." : "Refresh"}
           </button>
         </div>
       </div>

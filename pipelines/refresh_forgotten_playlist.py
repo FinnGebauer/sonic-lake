@@ -48,7 +48,7 @@ for p in (ROOT / "pipelines", ROOT / "backend" / "app", ROOT / "ml"):
 
 import ranker  # noqa: E402
 import state_store  # noqa: E402
-from text_norm import norm_text  # noqa: E402
+from text_norm import make_canonical_key, norm_text  # noqa: E402
 
 console = Console()
 DB_PATH = ROOT / "data" / "sonic_lake.duckdb"
@@ -118,16 +118,24 @@ class SpotifyUserAPI:
     def req(self, method: str, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
         url = f"https://api.spotify.com/v1/{path.lstrip('/')}"
         headers = {"Authorization": f"Bearer {self.user_token}"}
-        r = self.client.request(method, url, headers=headers, json=payload, params=params)
-        if r.status_code == 429:
-            wait = float(r.headers.get("Retry-After", "2"))
-            time.sleep(min(wait, 10.0))
+        last_resp = None
+        for attempt in range(3):
             r = self.client.request(method, url, headers=headers, json=payload, params=params)
-        if r.status_code in (200, 201) and r.text.strip():
-            return r.json()
-        if r.status_code == 204 or not r.text.strip():
+            last_resp = r
+            if r.status_code == 429:
+                wait = min(float(r.headers.get("Retry-After", "2")), 10.0)
+                time.sleep(wait)
+                continue
+            if r.status_code in (500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.75 * (attempt + 1))
+                continue
+            break
+        assert last_resp is not None
+        if last_resp.status_code in (200, 201) and last_resp.text.strip():
+            return last_resp.json()
+        if last_resp.status_code == 204 or not last_resp.text.strip():
             return {"ok": True}
-        raise RuntimeError(f"Spotify {method} /{path} HTTP {r.status_code}: {r.text[:240]}")
+        raise RuntimeError(f"Spotify {method} /{path} HTTP {last_resp.status_code}: {last_resp.text[:240]}")
 
     def find_album_tracks(self, artist: str, album: str, spotify_album_id: str | None = None) -> list[dict]:
         """Return ALL album tracks in original disc/tracklist order (`id`, `uri`, `name`)."""
@@ -386,6 +394,37 @@ def sequence_by_clap(albums: list[dict], clap_lookup: dict) -> list[dict]:
     return ordered + unembedded
 
 
+def _fetch_live_lb_recent_albums(min_listened_at: int = 0) -> set[str]:
+    """Fetch recent ListenBrainz listens (up to 500) to catch albums spun since the last DuckDB build."""
+    username = os.environ.get("LISTENBRAINZ_USER", "Yndi_")
+    try:
+        with httpx.Client(timeout=6.0) as client:
+            resp = client.get(
+                f"https://api.listenbrainz.org/1/user/{username}/listens",
+                params={"count": 500},
+                headers={"User-Agent": "SonicLake/3.0"},
+            )
+            if resp.status_code != 200:
+                return set()
+            listens = ((resp.json() or {}).get("payload") or {}).get("listens") or []
+    except Exception:
+        return set()
+
+    counts: dict[str, int] = {}
+    for item in listens:
+        ts = int(item.get("listened_at") or 0)
+        if min_listened_at and ts <= min_listened_at:
+            continue
+        meta = item.get("track_metadata") or {}
+        art = meta.get("artist_name") or ""
+        alb = meta.get("release_name") or ""
+        if art and alb:
+            ck = make_canonical_key(art, alb)
+            counts[ck] = counts.get(ck, 0) + 1
+    # Any album with at least 2 recent listens counts as recently revisited
+    return {ck for ck, n in counts.items() if n >= 2}
+
+
 def run_forgotten_playlist(
     mode: str = "top",
     album_count: int = 10,
@@ -412,13 +451,14 @@ def run_forgotten_playlist(
 
     pool = load_forgotten_pool(con, mode=mode)
     pool_by_key = {a["canonical_album_key"]: a for a in pool}
+    live_played_keys = _fetch_live_lb_recent_albums(min_listened_at=0)
 
     # Smart Sunday check: if no new listens at all OR none of the currently active albums were spun,
     # leave the Spotify playlist untouched! If some were spun, graduate ONLY those and top back up.
     kept_albums: list[dict] = []
     graduated_keys: list[str] = []
     if smart_skip_unchanged and existing_id and active_keys:
-        if max_listened_at <= last_listened_at:
+        if max_listened_at <= last_listened_at and not (set(active_keys) & live_played_keys):
             con.close()
             return {
                 "skipped": True,
@@ -426,7 +466,7 @@ def run_forgotten_playlist(
                 "spotify_url": existing_url,
                 "active_albums": len(active_keys),
             }
-        # Check which active albums received any listen after `last_listened_at`
+        # Check which active albums received any listen after `last_listened_at` (DuckDB + live LB)
         ph = ",".join("?" for _ in active_keys)
         played_since = {
             r[0]
@@ -439,7 +479,7 @@ def run_forgotten_playlist(
                 """,
                 [*active_keys, last_listened_at],
             ).fetchall()
-        }
+        } | (set(active_keys) & live_played_keys)
         for k in active_keys:
             if k in played_since or k not in pool_by_key:
                 graduated_keys.append(k)
@@ -460,9 +500,16 @@ def run_forgotten_playlist(
     if not pool:
         raise RuntimeError("No forgotten obsessions found in mart_forgotten_obsessions.")
 
-    avoid_keys = (state_store.get_recent_forgotten_keys(last_n_batches=3) if mode == "rotating" else set()) | {
-        a["canonical_album_key"] for a in kept_albums
-    } | set(graduated_keys)
+    # Always exclude currently active albums, recently spun live LB albums, and the last 3 rotated batches
+    # across ALL modes so manual Rotate 10 always delivers fresh records instead of repeating the same top 10.
+    recent_history_keys = state_store.get_recent_forgotten_keys(last_n_batches=3)
+    hard_avoid_keys = (
+        {a["canonical_album_key"] for a in kept_albums}
+        | set(graduated_keys)
+        | (set() if smart_skip_unchanged else set(active_keys))
+        | live_played_keys
+    )
+    avoid_keys = hard_avoid_keys | recent_history_keys
     avoid_artists = {a["artist_norm"] for a in kept_albums}
     needed = max(0, album_count - len(kept_albums))
     new_picks = select_forgotten_albums(
@@ -472,6 +519,18 @@ def run_forgotten_playlist(
         avoid_keys=avoid_keys,
         avoid_artists=avoid_artists,
     ) if needed > 0 else []
+    # If strict 3-batch cooldown leaves fewer than `needed` albums, relax history while still blocking active + live-played
+    if len(new_picks) < needed:
+        already_picked = {a["canonical_album_key"] for a in new_picks}
+        picked_artists = avoid_artists | {a["artist_norm"] for a in new_picks}
+        top_up = select_forgotten_albums(
+            pool,
+            mode=mode,
+            album_count=needed - len(new_picks),
+            avoid_keys=hard_avoid_keys | already_picked,
+            avoid_artists=picked_artists,
+        )
+        new_picks.extend(top_up)
     albums = kept_albums + new_picks
 
     if clap_sequence:

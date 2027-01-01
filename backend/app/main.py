@@ -55,6 +55,16 @@ app.add_middleware(
 )
 
 
+_EXTERNAL_SLOW_PREFIXES = (
+    "/api/spotify/",
+    "/api/preview",
+    "/api/label-radar/refresh",
+    "/api/concerts/copenhagen/refresh",
+    "/api/vibe",
+    "/api/vault/vibe",
+)
+
+
 @app.middleware("http")
 async def request_logging_and_headers(request: Request, call_next):
     t0 = time.perf_counter()
@@ -70,11 +80,12 @@ async def request_logging_and_headers(request: Request, call_next):
     if path in ("/", "/index.html"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     if path.startswith("/api/"):
+        slow_threshold_ms = 10000.0 if path.startswith(_EXTERNAL_SLOW_PREFIXES) else 2500.0
         if response.status_code >= 500:
             logger.error("%s %s -> %d (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
         elif response.status_code >= 400:
             logger.warning("%s %s -> %d (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
-        elif elapsed_ms >= 1000.0:
+        elif elapsed_ms >= slow_threshold_ms:
             logger.warning("Slow request %s %s -> %d (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
     return response
 

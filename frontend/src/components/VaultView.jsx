@@ -13,8 +13,6 @@ import {
   ExternalLink,
   X,
   HardDrive,
-  CheckCircle2,
-  FolderInput,
   ChevronDown,
   ChevronRight,
   ListPlus,
@@ -78,6 +76,9 @@ export default function VaultView({
   const [genreFilter, setGenreFilter] = useState("all");
   const [sortBy, setSortBy] = useState("artist"); // 'artist' | 'year' | 'plays' | 'recent'
   const [query, setQuery] = useState("");
+  const [vibeResults, setVibeResults] = useState(null); // null | { prompt, scoreById: Map<string, number> }
+  const [vibeLoading, setVibeLoading] = useState(false);
+  const [searchFocused, setSearchFocused] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const [expandedListId, setExpandedListId] = useState(null);
   const [bookletAlbum, setBookletAlbum] = useState(null);
@@ -136,8 +137,44 @@ export default function VaultView({
       .slice(0, 10);
   }, [data]);
 
+  async function runVaultVibe(promptOverride) {
+    const prompt = (promptOverride ?? query).trim();
+    if (!prompt) return;
+    if (promptOverride !== undefined) setQuery(promptOverride);
+    setVibeLoading(true);
+    setToast("");
+    try {
+      const r = await fetch("/api/vault/vibe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, top_k: 40 }),
+      });
+      const d = await r.json();
+      if (r.ok && d.items?.length) {
+        const scoreById = new Map(d.items.map(it => [it.vault_album_id, it.vibe_score]));
+        setVibeResults({ prompt, scoreById });
+        setActiveIdx(0);
+      } else {
+        setToast(d.detail || `No CLAP matches for "${prompt}"`);
+      }
+    } finally {
+      setVibeLoading(false);
+    }
+  }
+
   const albums = useMemo(() => {
     const raw = data?.albums || [];
+    if (vibeResults) {
+      const matched = raw.filter(a => {
+        if (!vibeResults.scoreById.has(a.vault_album_id)) return false;
+        if (fmtFilter === "flac" && !a.is_lossless) return false;
+        if (fmtFilter === "mp3" && a.is_lossless) return false;
+        return true;
+      });
+      return [...matched].sort(
+        (a, b) => (vibeResults.scoreById.get(b.vault_album_id) || 0) - (vibeResults.scoreById.get(a.vault_album_id) || 0)
+      );
+    }
     const q = query.trim().toLowerCase();
     const filtered = raw.filter(a => {
       if (fmtFilter === "flac" && !a.is_lossless) return false;
@@ -165,7 +202,7 @@ export default function VaultView({
       sorted.sort((a, b) => a.artist.localeCompare(b.artist) || (a.year || 0) - (b.year || 0));
     }
     return sorted;
-  }, [data, fmtFilter, genreFilter, sortBy, query]);
+  }, [data, fmtFilter, genreFilter, sortBy, query, vibeResults]);
 
   // Snap to currently playing Vault album on initial Vault open (instead of alphabetical #1)
   useEffect(() => {
@@ -192,6 +229,7 @@ export default function VaultView({
       // Clear active filters so the target album becomes visible, then snap on next render
       setFmtFilter("all");
       setGenreFilter("all");
+      setVibeResults(null);
       setQuery("");
       setPendingFocusId(focusAlbumRequest.id);
     }
@@ -255,36 +293,23 @@ export default function VaultView({
     <div className="space-y-4">
       {/* Top Vault Header & Stats Bar */}
       <div className="sl-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <h1 className="sl-display text-lg font-semibold flex items-center gap-2">
-              <HardDrive className="w-4 h-4" style={{ color: "var(--sl-accent-2)" }} />
-              Owned Vault
-            </h1>
-            {summary && (
-              <span className="sl-mono text-[11px] sl-muted">
-                {summary.total_albums} albums ·{" "}
-                <span style={{ color: "var(--sl-accent-2)" }}>{summary.lossless_count} FLAC</span> ·{" "}
-                {summary.lossy_count} MP3 · {summary.total_tracks} tracks · {fmtSize(summary.total_bytes)}
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-[11px] sl-muted">
-            <span className="flex items-center gap-1">
-              <FolderInput className="w-3 h-3 opacity-75" />
-              Drag &amp; drop Bandcamp ZIPs or album folders anywhere onto this window to import
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <h1 className="sl-display text-lg font-semibold flex items-center gap-2">
+            <HardDrive className="w-4 h-4" style={{ color: "var(--sl-accent-2)" }} />
+            Owned Vault
+          </h1>
+          {summary && (
+            <span className="sl-mono text-[11px] sl-muted">
+              {summary.total_albums} albums ·{" "}
+              <span style={{ color: "var(--sl-accent-2)" }}>{summary.lossless_count} FLAC</span> ·{" "}
+              {summary.lossy_count} MP3 · {fmtSize(summary.total_bytes)}
             </span>
-            {summary?.listenbrainz_scrobble_ready && (
-              <span className="sl-mono text-[10px] flex items-center gap-1" style={{ color: "var(--sl-good)" }}>
-                <CheckCircle2 className="w-3 h-3" /> ListenBrainz Scrobble ON
-              </span>
-            )}
-          </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           <button onClick={spinRandom} className="sl-btn-ghost px-2.5 py-1.5 text-xs flex items-center gap-1.5" title="Spin a random owned album">
-            <Shuffle className="w-3.5 h-3.5" style={{ color: "var(--sl-accent-2)" }} /> Spin Random
+            <Shuffle className="w-3.5 h-3.5" style={{ color: "var(--sl-accent-2)" }} /> Random
           </button>
           <button
             onClick={handleRescan}
@@ -301,7 +326,7 @@ export default function VaultView({
               className="px-2.5 py-1 rounded flex items-center gap-1 transition"
               style={viewMode === "coverflow" ? { background: "var(--sl-accent)", color: "var(--sl-accent-fg)" } : { color: "var(--sl-muted)" }}
             >
-              <Layers className="w-3.5 h-3.5" /> Cover Flow
+              <Layers className="w-3.5 h-3.5" /> Flow
             </button>
             <button
               onClick={() => setViewMode("list")}
@@ -352,40 +377,100 @@ export default function VaultView({
             ))}
           </div>
 
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 sl-muted absolute left-2.5 top-2" />
-            <input
-              value={query}
+          <form
+            onSubmit={e => {
+              e.preventDefault();
+              runVaultVibe();
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 sl-muted absolute left-2.5 top-2" />
+              <input
+                value={query}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setTimeout(() => setSearchFocused(false), 160)}
+                onChange={e => {
+                  setQuery(e.target.value);
+                  if (vibeResults) setVibeResults(null);
+                  setActiveIdx(0);
+                }}
+                placeholder="Search or vibe (Enter)..."
+                className="sl-input pl-7 pr-2.5 py-1 text-xs w-52 sm:w-60"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={!query.trim() || vibeLoading}
+              className="sl-btn-accent px-2.5 py-1 text-xs flex items-center gap-1 disabled:opacity-40"
+              title="Search Owned Vault by 512-D CLAP audio mood/vibe"
+            >
+              <Sparkles className="w-3 h-3" />
+              {vibeLoading ? "..." : "Vibe"}
+            </button>
+            {vibeResults && (
+              <button
+                type="button"
+                onClick={() => {
+                  setVibeResults(null);
+                  setQuery("");
+                  setActiveIdx(0);
+                }}
+                className="sl-btn-ghost px-2 py-1 text-xs flex items-center gap-1"
+                title="Clear Vibe search"
+              >
+                <X className="w-3 h-3" /> Reset
+              </button>
+            )}
+          </form>
+        </div>
+
+        {!vibeResults && (
+          <div className="flex items-center gap-1.5 sl-muted">
+            <select
+              value={sortBy}
               onChange={e => {
-                setQuery(e.target.value);
+                setSortBy(e.target.value);
                 setActiveIdx(0);
               }}
-              placeholder="Filter owned shelf..."
-              className="sl-input pl-7 pr-2.5 py-1 text-xs w-48"
-            />
+              className="sl-input px-2 py-1 text-xs"
+            >
+              <option value="artist">Artist (A–Z)</option>
+              <option value="year">Newest</option>
+              <option value="plays">Most Played</option>
+              <option value="recent">Recently Added</option>
+            </select>
           </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 sl-muted">
-          <span className="sl-mono text-[10px] uppercase">Sort</span>
-          <select
-            value={sortBy}
-            onChange={e => {
-              setSortBy(e.target.value);
-              setActiveIdx(0);
-            }}
-            className="sl-input px-2 py-1 text-xs"
-          >
-            <option value="artist">Artist (A–Z)</option>
-            <option value="year">Release Year (Newest)</option>
-            <option value="plays">Most Played (12y)</option>
-            <option value="recent">Recently Added</option>
-          </select>
-        </div>
+        )}
       </div>
 
+      {/* Quick CLAP Mood Chips (only when search focused & empty) */}
+      {searchFocused && !query && !vibeResults && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {[
+            "dreamy shoegaze reverb",
+            "quiet acoustic folk",
+            "heavy distorted punk",
+            "late night ambient",
+          ].map(mood => (
+            <button
+              key={mood}
+              type="button"
+              onMouseDown={e => {
+                e.preventDefault();
+                runVaultVibe(mood);
+              }}
+              className="sl-btn-ghost px-2.5 py-0.5 flex items-center gap-1"
+            >
+              <Sparkles className="w-2.5 h-2.5" style={{ color: "var(--sl-accent-2)" }} />
+              {mood}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Genre Browsing Pills */}
-      {topGenres.length > 0 && (
+      {!vibeResults && topGenres.length > 0 && (
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
           <button
             onClick={() => {
@@ -435,16 +520,26 @@ export default function VaultView({
             playingKey={playingVaultId}
             getKey={alb => alb.vault_album_id}
             renderCornerBadge={alb => (
-              <span
-                className="sl-mono text-[10px] font-semibold px-2 py-0.5 rounded shadow"
-                style={
-                  alb.is_lossless
-                    ? { background: "rgba(217,164,65,0.92)", color: "#14110F" }
-                    : { background: "rgba(20,17,15,0.86)", color: "#CFC7BC", border: "1px solid var(--sl-border-strong)" }
-                }
-              >
-                {alb.format_badge}
-              </span>
+              <>
+                <span
+                  className="sl-mono text-[10px] font-semibold px-2 py-0.5 rounded shadow"
+                  style={
+                    alb.is_lossless
+                      ? { background: "rgba(217,164,65,0.92)", color: "#14110F" }
+                      : { background: "rgba(20,17,15,0.86)", color: "#CFC7BC", border: "1px solid var(--sl-border-strong)" }
+                  }
+                >
+                  {alb.format_badge}
+                </span>
+                {vibeResults?.scoreById?.has(alb.vault_album_id) && (
+                  <span
+                    className="sl-mono text-[10px] font-semibold px-1.5 py-0.5 rounded shadow"
+                    style={{ background: "rgba(0,0,0,0.72)", color: "#fff" }}
+                  >
+                    {Math.round((vibeResults.scoreById.get(alb.vault_album_id) || 0) * 100)}%
+                  </span>
+                )}
+              </>
             )}
             renderBottomStrip={alb => {
               const isThisAlbum = playingVaultId === alb.vault_album_id;

@@ -82,10 +82,7 @@ export default function CoverFlow({
       }}
     >
       {/* Top subtle counter + prev/next controls */}
-      <div className="flex items-center justify-between px-4 pt-3 pb-1 text-xs">
-        <span className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
-          ← → or scroll
-        </span>
+      <div className="flex items-center justify-end px-4 pt-3 pb-1 text-xs">
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => step(-1)}

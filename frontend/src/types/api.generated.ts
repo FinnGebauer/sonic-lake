@@ -306,6 +306,10 @@ export interface MusicDbSummary {
   top_genres: MusicDbGenreCount[];
 }
 
+export interface OpenUrlReq {
+  url: string;
+}
+
 export interface PastUnloggedShow {
   show_id: string;
   artist: string;
@@ -609,6 +613,11 @@ export interface VaultTrack {
   size_bytes: number;
   stream_url: string;
   preview: string;
+}
+
+export interface VaultVibeRequest {
+  prompt: string;
+  top_k?: number;
 }
 
 export interface VibeItem {

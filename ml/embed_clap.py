@@ -171,6 +171,69 @@ def download_album_waveforms(
     return row["canonical_album_key"], [], "download_error"
 
 
+def decode_local_audio_window(
+    file_path: Path,
+    duration_s: float | None = None,
+    target_sr: int = TARGET_SR,
+) -> np.ndarray | None:
+    """Decode one representative 10s mono 48kHz window directly from a local FLAC/MP3/M4A file via ffmpeg."""
+    if not file_path.exists():
+        return None
+    dur = float(duration_s or 0.0)
+    if dur > 25.0:
+        offset = max(0.0, dur * 0.35)
+    elif dur > 12.0:
+        offset = max(0.0, (dur - 10.0) / 2.0)
+    else:
+        offset = 0.0
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error",
+                "-ss", f"{offset:.2f}",
+                "-t", "10",
+                "-i", str(file_path),
+                "-f", "f32le", "-ac", "1", "-ar", str(target_sr),
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and len(proc.stdout) >= target_sr * 4 * 2:
+            arr = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+            win = target_sr * 10
+            return arr[:win] if len(arr) > win else arr
+    except Exception:
+        return None
+    return None
+
+
+def load_vault_album_waveforms(row: dict) -> tuple[str, list[np.ndarray], str]:
+    """Pick up to 3 representative tracks from a local Vault album and decode 10s windows."""
+    tracks = row.get("tracks") or []
+    if not tracks:
+        return row["canonical_album_key"], [], "decode_error"
+    # Prefer tracks >= 45s (skip brief intros/skits), then sample opener, middle, and ~75% mark
+    substantive = [t for t in tracks if float(t.get("duration_s") or 0) >= 45.0]
+    pool = substantive if len(substantive) >= 3 else tracks
+    n = len(pool)
+    if n <= 3:
+        picks = pool
+    else:
+        idxs = sorted({0, n // 2, min(n - 1, int(n * 0.75))})
+        picks = [pool[i] for i in idxs]
+
+    waves: list[np.ndarray] = []
+    for t in picks:
+        fp = Path(t["file_abs"])
+        w = decode_local_audio_window(fp, t.get("duration_s"))
+        if w is not None:
+            waves.append(w)
+    if waves:
+        return row["canonical_album_key"], waves, "ok"
+    return row["canonical_album_key"], [], "decode_error"
+
+
 def compute_umap_coords(rows: list[dict]) -> list[dict]:
     if len(rows) < 20:
         for r in rows:
@@ -191,9 +254,10 @@ def compute_umap_coords(rows: list[dict]) -> list[dict]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Tower A: Local M1 MPS LAION-CLAP 512-D Audio Embeddings")
     parser.add_argument("--limit", type=int, default=3500, help="Max albums to encode in this run")
-    parser.add_argument("--dl-workers", type=int, default=8, help="Concurrent MP3 download threads")
+    parser.add_argument("--dl-workers", type=int, default=8, help="Concurrent download/decode threads")
     parser.add_argument("--batch-albums", type=int, default=8, help="Albums per MPS inference batch")
     parser.add_argument("--full-30s", action="store_true", help="Encode all three 10s windows per 30s preview")
+    parser.add_argument("--vault", action="store_true", help="Encode owned local Vault FLAC/MP3 albums directly from disk")
     parser.add_argument("--skip-umap", action="store_true")
     parser.add_argument("--reset", action="store_true", help="Ignore existing cache and re-encode from scratch")
     args = parser.parse_args()
@@ -206,61 +270,95 @@ def main() -> None:
         for r in pq.read_table(OUT_PATH).to_pylist():
             existing[r["canonical_album_key"]] = r
 
-    con = duckdb.connect(str(DB_PATH), read_only=True)
-    # Prioritize: MusicDB Favorites -> MusicDB Rest -> High-engagement ListenBrainz -> Unheard Catalog
-    rows = con.execute("""
-        with targets as (
-            select
-                p.canonical_album_key,
-                coalesce(e.artist, u.artist) as artist,
-                coalesce(e.album, u.album) as album,
-                p.deezer_album_id,
-                p.track_1_preview,
-                p.track_2_preview,
-                p.track_3_preview,
-                case
-                    when coalesce(e.is_favorite, false) or (coalesce(e.in_musicdb, false) and coalesce(e.musicdb_year, 0) >= 2025) then 1
-                    when coalesce(u.is_unheard_album, false) then 2
-                    when coalesce(e.in_musicdb, false) then 3
-                    else 4
-                end as prio,
-                coalesce(e.total_plays, 0) as plays,
-                coalesce(u.graph_score, 0) as gscore
-            from main_silver.stg_album_previews p
-            left join main_gold.mart_album_engagement e on p.canonical_album_key = e.canonical_album_key
-            left join main_gold.mart_unheard_candidates u on p.canonical_album_key = u.canonical_album_key
-            where p.has_previews
-        )
-        select canonical_album_key, artist, album, deezer_album_id, track_1_preview, track_2_preview, track_3_preview
-        from targets
-        where artist is not null and album is not null
-        order by prio asc, gscore desc, plays desc
-    """).fetchall()
-    con.close()
+    if args.vault:
+        alb_pq = ROOT / "data" / "bronze" / "raw_local_library_albums.parquet"
+        trk_pq = ROOT / "data" / "bronze" / "raw_local_library_tracks.parquet"
+        if not alb_pq.exists() or not trk_pq.exists():
+            raise SystemExit(f"Vault parquets not found ({alb_pq}). Run pipelines/ingest_vault.py first.")
+        tracks_by_alb: dict[str, list[dict]] = {}
+        for tr in pq.read_table(trk_pq).to_pylist():
+            tracks_by_alb.setdefault(tr["vault_album_id"], []).append(tr)
+        for trs in tracks_by_alb.values():
+            trs.sort(key=lambda t: (int(t.get("disc_num") or 1), int(t.get("track_num") or 0)))
 
-    todo = [
-        {
-            "canonical_album_key": r[0],
-            "artist": r[1],
-            "album": r[2],
-            "deezer_album_id": r[3],
-            "track_1_preview": r[4],
-            "track_2_preview": r[5],
-            "track_3_preview": r[6],
-        }
-        for r in rows
-        if r[0] not in existing
-    ][: args.limit]
+        todo = []
+        seen_keys: set[str] = set()
+        for alb in pq.read_table(alb_pq).to_pylist():
+            ck = alb.get("canonical_album_key") or ""
+            if not ck or ck in existing or ck in seen_keys:
+                continue
+            trs = tracks_by_alb.get(alb["vault_album_id"]) or []
+            if not trs:
+                continue
+            seen_keys.add(ck)
+            todo.append({
+                "canonical_album_key": ck,
+                "artist": alb["artist"],
+                "album": alb["album"],
+                "tracks": trs,
+            })
+        todo = todo[: args.limit]
+    else:
+        con = duckdb.connect(str(DB_PATH), read_only=True)
+        # Prioritize: MusicDB Favorites -> MusicDB Rest -> High-engagement ListenBrainz -> Unheard Catalog
+        rows = con.execute("""
+            with targets as (
+                select
+                    p.canonical_album_key,
+                    coalesce(e.artist, u.artist) as artist,
+                    coalesce(e.album, u.album) as album,
+                    p.deezer_album_id,
+                    p.track_1_preview,
+                    p.track_2_preview,
+                    p.track_3_preview,
+                    case
+                        when coalesce(e.is_favorite, false) or (coalesce(e.in_musicdb, false) and coalesce(e.musicdb_year, 0) >= 2025) then 1
+                        when coalesce(u.is_unheard_album, false) then 2
+                        when coalesce(e.in_musicdb, false) then 3
+                        else 4
+                    end as prio,
+                    coalesce(e.total_plays, 0) as plays,
+                    coalesce(u.graph_score, 0) as gscore
+                from main_silver.stg_album_previews p
+                left join main_gold.mart_album_engagement e on p.canonical_album_key = e.canonical_album_key
+                left join main_gold.mart_unheard_candidates u on p.canonical_album_key = u.canonical_album_key
+                where p.has_previews
+            )
+            select canonical_album_key, artist, album, deezer_album_id, track_1_preview, track_2_preview, track_3_preview
+            from targets
+            where artist is not null and album is not null
+            order by prio asc, gscore desc, plays desc
+        """).fetchall()
+        con.close()
 
-    console.print(f"[cyan]CLAP 512-D Encoder: {len(existing):,} cached | {len(todo):,} to encode[/cyan]")
+        todo = [
+            {
+                "canonical_album_key": r[0],
+                "artist": r[1],
+                "album": r[2],
+                "deezer_album_id": r[3],
+                "track_1_preview": r[4],
+                "track_2_preview": r[5],
+                "track_3_preview": r[6],
+            }
+            for r in rows
+            if r[0] not in existing
+        ][: args.limit]
+
+    mode_lbl = "Local Vault" if args.vault else "Deezer Previews"
+    console.print(f"[cyan]CLAP 512-D Encoder ({mode_lbl}): {len(existing):,} cached | {len(todo):,} to encode[/cyan]")
 
     if todo:
         from transformers import ClapModel, ClapProcessor
 
         device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
         console.print(f"[cyan]Loading [bold]{MODEL_ID}[/bold] on [bold]{device.type.upper()}[/bold]...[/cyan]")
-        processor = ClapProcessor.from_pretrained(MODEL_ID)
-        model = ClapModel.from_pretrained(MODEL_ID).to(device)
+        try:
+            processor = ClapProcessor.from_pretrained(MODEL_ID, local_files_only=True)
+            model = ClapModel.from_pretrained(MODEL_ID, local_files_only=True).to(device)
+        except Exception:
+            processor = ClapProcessor.from_pretrained(MODEL_ID)
+            model = ClapModel.from_pretrained(MODEL_ID).to(device)
         model.eval()
 
         t0 = time.time()
@@ -272,13 +370,16 @@ def main() -> None:
                 batch_rows = todo[start : start + args.batch_albums]
                 row_by_key = {r["canonical_album_key"]: r for r in batch_rows}
 
-                # Parallel download + ffmpeg decode for this batch
+                # Parallel decode (local Vault files or Deezer previews) for this batch
                 all_waves: list[np.ndarray] = []
                 album_slices: list[tuple[str, int, int]] = []
                 with concurrent.futures.ThreadPoolExecutor(max_workers=args.dl_workers) as pool:
-                    for key, waves, reason in pool.map(
-                        lambda r: download_album_waveforms(client, r, full_30s=args.full_30s), batch_rows
-                    ):
+                    worker_fn = (
+                        load_vault_album_waveforms
+                        if args.vault
+                        else (lambda r: download_album_waveforms(client, r, full_30s=args.full_30s))
+                    )
+                    for key, waves, reason in pool.map(worker_fn, batch_rows):
                         if waves:
                             lo = len(all_waves)
                             all_waves.extend(waves)

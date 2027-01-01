@@ -335,15 +335,39 @@ def _extract_vibe_concepts(prompt: str) -> list[tuple[str, list[str], bool]]:
     return concepts
 
 
-@router.post("/api/vibe", response_model=VibeResponse)
-def api_vibe(req: VibeReq) -> dict:
-    """Hybrid Vibe Search: hub-corrected library-grounded CLAP audio prototypes + exact genre/tag matching
-    + zero-shot LAION-CLAP text fallback + gentle Scene Graph prior (max 1 album/artist, studio-only)."""
+def encode_clap_text(prompt: str) -> np.ndarray | None:
+    """Encode a free-text vibe prompt into 512-D LAION-CLAP space with idle auto-unload."""
     global _CLAP_MODEL, _CLAP_PROC, _CLAP_DEVICE
     import torch
     from transformers import ClapModel, ClapProcessor
 
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    try:
+        with _CLAP_LOCK:
+            if _CLAP_MODEL is None:
+                _CLAP_DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+                _CLAP_PROC = ClapProcessor.from_pretrained(ranker.MODEL_ID, local_files_only=True)
+                _CLAP_MODEL = ClapModel.from_pretrained(ranker.MODEL_ID, local_files_only=True).to(_CLAP_DEVICE)
+                _CLAP_MODEL.eval()
+            inputs = _CLAP_PROC(text=[prompt], return_tensors="pt", padding=True)
+            inputs = {k: v.to(_CLAP_DEVICE) for k, v in inputs.items()}
+            with torch.no_grad():
+                out = _CLAP_MODEL.get_text_features(**inputs)
+                if not isinstance(out, torch.Tensor):
+                    out = out.pooler_output
+                qvec = out.detach().cpu().numpy().astype(np.float32)[0]
+            _schedule_clap_unload()
+        qvec /= max(float(np.linalg.norm(qvec)), 1e-8)
+        return qvec
+    except Exception as exc:
+        logger.warning("CLAP text embedding unavailable for vibe search (falling back to metadata): %s", exc)
+        return None
+
+
+@router.post("/api/vibe", response_model=VibeResponse)
+def api_vibe(req: VibeReq) -> dict:
+    """Hybrid Vibe Search: hub-corrected library-grounded CLAP audio prototypes + exact genre/tag matching
+    + zero-shot LAION-CLAP text fallback + gentle Scene Graph prior (max 1 album/artist, studio-only)."""
     towers = get_towers()
     clap = towers["clap"]
     if not clap:
@@ -409,26 +433,7 @@ def api_vibe(req: VibeReq) -> dict:
             term_protos.append((name, pats, is_genre, proto))
 
     # 2. Zero-shot LAION-CLAP text vector (strongest for acoustic descriptions; blended gently with grounded concepts)
-    qvec = None
-    try:
-        with _CLAP_LOCK:
-            if _CLAP_MODEL is None:
-                _CLAP_DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-                _CLAP_PROC = ClapProcessor.from_pretrained(ranker.MODEL_ID, local_files_only=True)
-                _CLAP_MODEL = ClapModel.from_pretrained(ranker.MODEL_ID, local_files_only=True).to(_CLAP_DEVICE)
-                _CLAP_MODEL.eval()
-            inputs = _CLAP_PROC(text=[req.prompt], return_tensors="pt", padding=True)
-            inputs = {k: v.to(_CLAP_DEVICE) for k, v in inputs.items()}
-            with torch.no_grad():
-                out = _CLAP_MODEL.get_text_features(**inputs)
-                if not isinstance(out, torch.Tensor):
-                    out = out.pooler_output
-                qvec = out.detach().cpu().numpy().astype(np.float32)[0]
-            _schedule_clap_unload()
-        qvec /= max(float(np.linalg.norm(qvec)), 1e-8)
-    except Exception as exc:
-        logger.warning("CLAP text embedding unavailable for vibe search (falling back to metadata): %s", exc)
-        qvec = None
+    qvec = encode_clap_text(req.prompt)
 
     ppr_max = max((v["score"] for v in towers["ppr"].values()), default=1.0) or 1.0
     pat_compiled = [

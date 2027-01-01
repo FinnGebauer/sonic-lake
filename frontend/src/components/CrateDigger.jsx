@@ -13,8 +13,6 @@ import {
   GalleryHorizontalEnd,
   Send,
   SlidersHorizontal,
-  Heart,
-  Compass,
 } from "lucide-react";
 import { hiResCover } from "../utils/coverUrl.js";
 import CoverFlow from "./CoverFlow.jsx";
@@ -65,16 +63,17 @@ export default function CrateDigger({
   initialSeed = null,
   onClearInitialSeed,
 }) {
-  // 4 opinionated Record Bins: 'backlog' | 'new' | 'missed' | 'wildcards'
+  // 2 clean Record Bins: 'new' | 'backlog' (Backlog Dig blends Scene Graph + Wildcards)
   const [bin, setBin] = useState("backlog");
   const [layoutMode, setLayoutMode] = useState("flow"); // 'flow' (default) | 'list'
 
-  // Tucked Tune Popover (defaults baked into Backlog / Wildcards)
+  // Tucked Tune Popover
   const [tuneOpen, setTuneOpen] = useState(false);
   const [era, setEra] = useState("backlog");
+  const [pool, setPool] = useState("all"); // 'all' | 'scene_graph' | 'out_of_bubble'
   const [brandNew, setBrandNew] = useState(true);
-  const [minPop, setMinPop] = useState(15);
-  const [maxPop, setMaxPop] = useState(65);
+  const [minPop, setMinPop] = useState(10);
+  const [maxPop, setMaxPop] = useState(50);
   const [seedAlbum, setSeedAlbum] = useState(null); // { key, label }
   const [rocchioStats, setRocchioStats] = useState({ pos: 0, outcomes: 0, neg: 0 });
 
@@ -92,8 +91,6 @@ export default function CrateDigger({
   const [radarUnheardOnly, setRadarUnheardOnly] = useState(true);
   const [radarSource, setRadarSource] = useState("all");
   const [radarLabel, setRadarLabel] = useState("");
-  const [missedItems, setMissedItems] = useState([]);
-  const [missedLoading, setMissedLoading] = useState(false);
 
   // Selection & Direct Push Feedback
   const [selectedKey, setSelectedKey] = useState(null);
@@ -102,9 +99,8 @@ export default function CrateDigger({
 
   const activeItems = useMemo(() => {
     if (bin === "new") return radarData?.items || [];
-    if (bin === "missed") return missedItems;
     return crateItems;
-  }, [bin, radarData, missedItems, crateItems]);
+  }, [bin, radarData, crateItems]);
 
   const selectedItem = useMemo(() => {
     if (!activeItems.length) return null;
@@ -127,22 +123,19 @@ export default function CrateDigger({
     }
   }, [activeItems, selectedKey]);
 
-  async function loadRecs(targetBin = bin, overrideSeed = undefined) {
+  async function loadRecs(overrideSeed = undefined) {
     const activeSeed = overrideSeed === undefined ? seedAlbum : overrideSeed;
-    const isWild = targetBin === "wildcards";
     setCrateLoading(true);
     setVibeMode(false);
     try {
       const qs = new URLSearchParams({
-        era: isWild ? "all" : era,
-        pool: isWild ? "out_of_bubble" : "scene_graph",
-        brand_new_artists: String(isWild ? true : brandNew),
+        era,
+        pool,
+        brand_new_artists: String(brandNew),
         top: "24",
       });
-      const effMin = isWild ? 0 : minPop;
-      const effMax = isWild ? Math.min(maxPop, 55) : maxPop;
-      if (effMin > 0) qs.set("min_pop", String(effMin));
-      if (effMax < 100) qs.set("max_pop", String(effMax));
+      if (minPop > 0) qs.set("min_pop", String(minPop));
+      if (maxPop < 100) qs.set("max_pop", String(maxPop));
       if (activeSeed?.key) qs.set("seed_key", activeSeed.key);
       const res = await fetch(`/api/recommendations?${qs}`).then(r => r.json());
       const nextItems = res.items || [];
@@ -174,16 +167,6 @@ export default function CrateDigger({
     }
   }
 
-  async function loadMissed() {
-    setMissedLoading(true);
-    try {
-      const res = await fetch("/api/rediscovery").then(r => r.json());
-      setMissedItems(res.missed_by_favorites || []);
-    } finally {
-      setMissedLoading(false);
-    }
-  }
-
   async function refreshLabelRadar() {
     setRadarRefreshing(true);
     try {
@@ -197,7 +180,7 @@ export default function CrateDigger({
   async function runVibe(e) {
     e?.preventDefault();
     if (!vibePrompt.trim()) return;
-    if (bin !== "backlog" && bin !== "wildcards") setBin("backlog");
+    if (bin !== "backlog") setBin("backlog");
     setCrateLoading(true);
     setVibeMode(true);
     setSeedAlbum(null);
@@ -226,18 +209,14 @@ export default function CrateDigger({
   }, [initialSeed]);
 
   useEffect(() => {
-    if (bin === "backlog" || bin === "wildcards") {
-      loadRecs(bin);
+    if (bin === "backlog") {
+      loadRecs();
     }
-  }, [bin, era, brandNew, minPop, maxPop, seedAlbum]);
+  }, [bin, era, pool, brandNew, minPop, maxPop, seedAlbum]);
 
   useEffect(() => {
     loadLabelRadar();
   }, [radarUnheardOnly, radarSource, radarLabel]);
-
-  useEffect(() => {
-    loadMissed();
-  }, []);
 
   function advanceAfterRemoval(removedKey) {
     const idx = activeItems.findIndex(x => x.canonical_album_key === removedKey);
@@ -249,7 +228,6 @@ export default function CrateDigger({
   function removeLocally(key) {
     setCrateItems(prev => prev.filter(x => x.canonical_album_key !== key));
     setRadarData(prev => (prev ? { ...prev, items: prev.items.filter(x => x.canonical_album_key !== key) } : prev));
-    setMissedItems(prev => prev.filter(x => x.canonical_album_key !== key));
   }
 
   async function handleAction(item, status) {
@@ -346,23 +324,11 @@ export default function CrateDigger({
   ];
 
   const primaryPlaylist = bin === "new" ? currentMonthPlaylist : needToListenPlaylist;
-  const secondaryPlaylist = bin === "new" ? needToListenPlaylist : currentMonthPlaylist;
-  const isBusy = bin === "new" ? radarLoading : bin === "missed" ? missedLoading : crateLoading;
-
-  // Auto-snap back to Backlog Dig if you clear the very last Missed by Favs album
-  useEffect(() => {
-    if (bin === "missed" && !missedLoading && missedItems.length === 0) {
-      setBin("backlog");
-    }
-  }, [bin, missedLoading, missedItems.length]);
+  const isBusy = bin === "new" ? radarLoading : crateLoading;
 
   const bins = [
     { id: "new", label: "New Releases", icon: Disc3, count: radarData?.unheard_count || 0, tone: "good" },
     { id: "backlog", label: "Backlog Dig", icon: Sparkles, tone: "accent" },
-    ...(missedItems.length > 0
-      ? [{ id: "missed", label: "Missed by Favs", icon: Heart, count: missedItems.length, tone: "gold" }]
-      : []),
-    { id: "wildcards", label: "Wildcards", icon: Compass, tone: "accent" },
   ];
 
   function triggerMoreLike(item) {
@@ -425,17 +391,6 @@ export default function CrateDigger({
           </button>
         )}
 
-        {secondaryPlaylist && !it.bandcamp_only && !compact && (
-          <button
-            disabled={pushingKey === `${it.canonical_album_key}:${secondaryPlaylist.id}`}
-            onClick={() => pushDirectToPlaylist(it, secondaryPlaylist)}
-            className="sl-btn-ghost px-2.5 py-1.5 disabled:opacity-45"
-            title={`Append full album to ${secondaryPlaylist.name}`}
-          >
-            + {shortPlaylistName(secondaryPlaylist.name)}
-          </button>
-        )}
-
         <button
           onClick={() => handleAction(it, "heard")}
           className="sl-btn-ghost px-2.5 py-1.5 flex items-center gap-1 hover:text-[var(--sl-accent-2)]"
@@ -462,7 +417,7 @@ export default function CrateDigger({
             }}
             title="Find unheard albums closest to this sound in 512-D CLAP space"
           >
-            <Sparkles className="w-3 h-3" /> More like
+            <Sparkles className="w-3 h-3" /> Similar
           </button>
         )}
 
@@ -631,13 +586,6 @@ export default function CrateDigger({
             Unheard only
           </label>
         </div>
-      ) : bin === "missed" ? (
-        <div className="sl-panel px-3.5 py-2 flex items-center justify-between gap-2 text-xs sl-muted">
-          <span>
-            Guaranteed unheard studio albums by artists you&apos;ve already played 40+ times (or archived 2+ albums in MusicDB).
-          </span>
-          <span className="sl-mono text-[11px] shrink-0">{missedItems.length} albums</span>
-        </div>
       ) : (
         /* Unified CLAP Vibe / Seed Bar + Collapsed Tune Popover */
         <div className="sl-panel px-3.5 py-2.5 space-y-2 text-xs relative">
@@ -650,7 +598,7 @@ export default function CrateDigger({
                   onFocus={() => setVibeFocused(true)}
                   onBlur={() => setTimeout(() => setVibeFocused(false), 160)}
                   onChange={e => setVibePrompt(e.target.value)}
-                  placeholder="Describe a vibe in 512-D CLAP space (e.g. 'raw screamo', 'dreamy shoegaze')..."
+                  placeholder="Vibe search (e.g. raw screamo, dreamy shoegaze)..."
                   className="sl-input w-full pl-8 pr-3 py-1.5 text-xs"
                 />
               </div>
@@ -662,7 +610,7 @@ export default function CrateDigger({
                   type="button"
                   onClick={() => {
                     setVibePrompt("");
-                    loadRecs(bin);
+                    loadRecs();
                   }}
                   className="sl-btn-ghost px-2 py-1.5 shrink-0"
                 >
@@ -683,83 +631,89 @@ export default function CrateDigger({
               </span>
             )}
 
-            {bin === "backlog" && (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setTuneOpen(v => !v)}
-                  className="sl-btn-ghost px-2.5 py-1.5 flex items-center gap-1.5"
-                  style={tuneOpen ? { borderColor: "var(--sl-accent-border)", color: "var(--sl-accent)" } : undefined}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setTuneOpen(v => !v)}
+                className="sl-btn-ghost px-2.5 py-1.5 flex items-center gap-1.5"
+                style={tuneOpen ? { borderColor: "var(--sl-accent-border)", color: "var(--sl-accent)" } : undefined}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" /> Tune
+              </button>
+              {tuneOpen && (
+                <div
+                  className="sl-panel absolute right-0 top-full mt-2 w-72 p-3.5 space-y-3 shadow-2xl z-30"
+                  style={{ borderColor: "var(--sl-border-strong)" }}
                 >
-                  <SlidersHorizontal className="w-3.5 h-3.5" /> Tune
-                </button>
-                {tuneOpen && (
-                  <div
-                    className="sl-panel absolute right-0 top-full mt-2 w-72 p-3.5 space-y-3 shadow-2xl z-30"
-                    style={{ borderColor: "var(--sl-border-strong)" }}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="sl-mono text-[10px] uppercase tracking-wider sl-muted">Crate Tuning</span>
-                      {(rocchioStats.pos > 0 || rocchioStats.neg > 0) && (
-                        <span className="sl-mono text-[10px] sl-muted">
-                          Rocchio +{rocchioStats.pos} / −{rocchioStats.neg}
-                        </span>
-                      )}
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[11px] sl-muted">Era</label>
-                      <select value={era} onChange={e => setEra(e.target.value)} className="sl-input w-full px-2 py-1 text-xs">
-                        <option value="backlog">Backlog (Pre-2025)</option>
-                        <option value="all">All Eras</option>
-                        <option value="recent">Recent (2025+)</option>
-                        <option value="classic">Pre-2018 Classics</option>
-                      </select>
-                    </div>
-                    <label className="flex items-center gap-2 text-xs cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={brandNew}
-                        onChange={e => setBrandNew(e.target.checked)}
-                        style={{ accentColor: "var(--sl-accent)" }}
-                      />
-                      Brand-new artists only (0 plays)
-                    </label>
-                    <div className="space-y-1">
-                      <div className="flex justify-between sl-mono text-[11px] sl-muted">
-                        <span>Min Pop</span>
-                        <span>{minPop}</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={60}
-                        step={5}
-                        value={minPop}
-                        onChange={e => setMinPop(Number(e.target.value))}
-                        className="w-full"
-                        style={{ accentColor: "var(--sl-accent)" }}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <div className="flex justify-between sl-mono text-[11px] sl-muted">
-                        <span>Max Pop</span>
-                        <span>{maxPop}</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={20}
-                        max={100}
-                        step={5}
-                        value={maxPop}
-                        onChange={e => setMaxPop(Number(e.target.value))}
-                        className="w-full"
-                        style={{ accentColor: "var(--sl-accent)" }}
-                      />
-                    </div>
+                  <div className="flex items-center justify-between">
+                    <span className="sl-mono text-[10px] uppercase tracking-wider sl-muted">Tune</span>
+                    {(rocchioStats.pos > 0 || rocchioStats.neg > 0) && (
+                      <span className="sl-mono text-[10px] sl-muted">
+                        +{rocchioStats.pos} / −{rocchioStats.neg}
+                      </span>
+                    )}
                   </div>
-                )}
-              </div>
-            )}
+                  <div className="space-y-1">
+                    <label className="text-[11px] sl-muted">Pool</label>
+                    <select value={pool} onChange={e => setPool(e.target.value)} className="sl-input w-full px-2 py-1 text-xs">
+                      <option value="all">All (Scene + Wildcards)</option>
+                      <option value="scene_graph">Scene Graph</option>
+                      <option value="out_of_bubble">Wildcards Only</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] sl-muted">Era</label>
+                    <select value={era} onChange={e => setEra(e.target.value)} className="sl-input w-full px-2 py-1 text-xs">
+                      <option value="backlog">Backlog (Pre-2025)</option>
+                      <option value="all">All Eras</option>
+                      <option value="recent">Recent (2025+)</option>
+                      <option value="classic">Pre-2018 Classics</option>
+                    </select>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={brandNew}
+                      onChange={e => setBrandNew(e.target.checked)}
+                      style={{ accentColor: "var(--sl-accent)" }}
+                    />
+                    Brand-new artists only
+                  </label>
+                  <div className="space-y-1">
+                    <div className="flex justify-between sl-mono text-[11px] sl-muted">
+                      <span>Min Pop</span>
+                      <span>{minPop}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={60}
+                      step={5}
+                      value={minPop}
+                      onChange={e => setMinPop(Number(e.target.value))}
+                      className="w-full"
+                      style={{ accentColor: "var(--sl-accent)" }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between sl-mono text-[11px] sl-muted">
+                      <span>Max Pop</span>
+                      <span>{maxPop}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={20}
+                      max={100}
+                      step={5}
+                      value={maxPop}
+                      onChange={e => setMaxPop(Number(e.target.value))}
+                      className="w-full"
+                      style={{ accentColor: "var(--sl-accent)" }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {vibeFocused && !vibePrompt && (
@@ -794,15 +748,11 @@ export default function CrateDigger({
       {/* Main Content: Cover Flow (Default) or Compact Keyboard Triage List */}
       {isBusy ? (
         <div className="sl-panel py-20 text-center text-xs sl-muted">
-          {bin === "new"
-            ? "Loading fresh artist & indie label drops..."
-            : bin === "missed"
-              ? "Scanning unheard albums by your favorite artists..."
-              : "Scoring unheard records across all 5 towers..."}
+          {bin === "new" ? "Loading new releases..." : "Loading recommendations..."}
         </div>
       ) : !activeItems.length ? (
         <div className="sl-panel py-20 text-center text-xs sl-muted">
-          No unheard records match this bin right now.
+          No records match right now.
         </div>
       ) : layoutMode === "flow" ? (
         <CoverFlow
@@ -825,11 +775,6 @@ export default function CrateDigger({
                 {it.candidate_pool === "out_of_bubble" && (
                   <span className="sl-mono text-[10px] px-1.5 py-0.5 rounded uppercase" style={{ background: "rgba(24,20,16,0.86)", color: "#D9A441" }}>
                     Wildcard
-                  </span>
-                )}
-                {bin === "missed" && it.artist_plays > 0 && (
-                  <span className="sl-mono text-[10px] px-1.5 py-0.5 rounded" style={{ background: "rgba(13,26,18,0.86)", color: "#6BBF8E" }}>
-                    {it.artist_plays}p artist
                   </span>
                 )}
                 {bin === "new" && (it.source_kind === "artist" || it.source_kind === "both" || it.artist_plays > 0) && (
@@ -903,15 +848,12 @@ export default function CrateDigger({
         <div className="flex flex-col-reverse lg:flex-row gap-5 items-start">
           <div className="flex-1 min-w-0 w-full sl-panel overflow-hidden">
             <div
-              className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b sl-divider"
+              className="px-4 py-2 flex items-center justify-between gap-2 border-b sl-divider"
               style={{ background: "var(--sl-surface-2)" }}
             >
               <span className="sl-mono text-[10px] uppercase tracking-wider sl-muted">
-                {activeItems.length} albums · keyboard triage
+                {activeItems.length} albums
               </span>
-              <div className="sl-mono text-[10px] flex flex-wrap items-center gap-1.5 sl-muted">
-                <span>J/K move</span> · <span>P play</span> · <span>A add</span> · <span>H heard</span> · <span>X skip</span>
-              </div>
             </div>
             <div className="divide-y sl-divider">
               {activeItems.map(it => {

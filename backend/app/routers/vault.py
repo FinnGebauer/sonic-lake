@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Iterator
 
 import duckdb
 import httpx
+import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
@@ -21,6 +23,7 @@ import state_store
 from config import get_settings
 from deps import USER_AGENT, get_bandcamp_meta, get_con, get_towers, get_vault_meta
 from logging_config import get_logger
+from routers.discover import _extract_vibe_concepts, encode_clap_text
 from schemas import (
     VaultAuditResponse,
     VaultLibraryResponse,
@@ -48,6 +51,118 @@ class ScrobbleRequest(BaseModel):
     track_id: str
     mode: str = "playing_now"  # "playing_now" | "single"
     listened_at: int | None = None
+
+
+class VaultVibeRequest(BaseModel):
+    prompt: str
+    top_k: int = 40
+
+
+@router.post("/api/vault/vibe")
+def api_vault_vibe(req: VaultVibeRequest) -> dict:
+    """Rank owned Vault albums by 512-D CLAP mood/vibe similarity + genre/tag grounding."""
+    prompt = (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Vibe prompt required")
+
+    towers = get_towers()
+    clap = towers["clap"]
+    if not clap:
+        raise HTTPException(status_code=400, detail="CLAP embeddings not built yet")
+
+    vault = get_vault_meta()
+    albums_by_id = vault["albums_by_id"]
+
+    # Gather artist-level MusicBrainz/MusicDB tags to supplement embedded Vault genres
+    tag_map: dict[str, str] = {}
+    con = get_con()
+    try:
+        for an, tags in con.execute(
+            """
+            select artist_norm, string_agg(distinct lower(tag), ', ')
+            from main_silver.dim_artist_tags
+            where artist_norm is not null
+            group by 1
+            """
+        ).fetchall():
+            if an and tags:
+                tag_map[an] = tags
+    except Exception:
+        pass
+    finally:
+        con.close()
+
+    embedded_albums: list[tuple[str, dict, str]] = []
+    for vid, a in albums_by_id.items():
+        ck = a.get("canonical_album_key") or ""
+        if ck not in clap:
+            continue
+        an = a.get("artist_norm") or ""
+        tags = f"{(a.get('genre') or '').lower()}, {tag_map.get(an, '')}"
+        embedded_albums.append((vid, a, tags))
+
+    if not embedded_albums:
+        return {"prompt": prompt, "count": 0, "embedded_vault_albums": 0, "items": []}
+
+    all_vecs = np.array([clap[a["canonical_album_key"]]["vec"] for _, a, _ in embedded_albums], dtype=np.float32)
+    bg_vec = all_vecs.mean(axis=0)
+
+    concepts = _extract_vibe_concepts(prompt)
+    pat_compiled: list[tuple[str, list[re.Pattern[str]], bool, np.ndarray]] = []
+    for name, pats, is_genre in concepts:
+        rxs = [re.compile(r"(?<![a-z])" + re.escape(p) + r"(?![a-z])") for p in pats]
+        vecs = [
+            clap[a["canonical_album_key"]]["vec"]
+            for _, a, tags in embedded_albums
+            if any(rx.search(tags) for rx in rxs) or name == (a.get("artist_norm") or "")
+        ]
+        if len(vecs) >= 3:
+            proto = np.mean(vecs, axis=0) - bg_vec
+            proto /= max(float(np.linalg.norm(proto)), 1e-8)
+            pat_compiled.append((name, rxs, is_genre, proto))
+
+    qvec = encode_clap_text(prompt)
+
+    scored: list[tuple[float, dict]] = []
+    for vid, a, tags in embedded_albums:
+        ck = a["canonical_album_key"]
+        info = clap[ck]
+        cv = info["vec"]
+        hub = float(np.dot(cv, bg_vec))
+        text_sim = float(np.dot(info["raw_vec"], qvec)) if qvec is not None else 0.0
+
+        matched: list[str] = []
+        if pat_compiled:
+            sims = [float(np.dot(cv, proto)) - 0.5 * hub for _, _, _, proto in pat_compiled]
+            tag_bonus = 0.0
+            for name, rxs, is_genre, _ in pat_compiled:
+                if any(rx.search(tags) for rx in rxs):
+                    tag_bonus += 0.25 if is_genre else 0.12
+                    matched.append(name)
+            concept_sc = 0.5 * float(np.mean(sims)) + 0.5 * float(np.min(sims))
+            score = concept_sc + (tag_bonus / len(pat_compiled)) + 0.22 * text_sim
+        else:
+            score = text_sim
+
+        scored.append((
+            score,
+            {
+                "vault_album_id": vid,
+                "canonical_album_key": ck,
+                "vibe_score": round(max(0.0, min(0.99, (score + 0.25) / 1.15)), 4),
+                "matched": matched,
+            },
+        ))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top_k = max(1, min(100, int(req.top_k or 40)))
+    items = [item for _, item in scored[:top_k]]
+    return {
+        "prompt": prompt,
+        "count": len(items),
+        "embedded_vault_albums": len(embedded_albums),
+        "items": items,
+    }
 
 
 def _ensure_in_vault(path: Path) -> Path:
